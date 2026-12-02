@@ -201,6 +201,8 @@ curl http://localhost:8080/metrics
 | `--namespace-label-value` | *(empty)* | Optional: required namespace label value (needs `--namespace-label`) |
 | `--namespace-fetch-timeout` | `2s` | Timeout for namespace label lookups |
 | `--system-controller-sas` | *(empty)* | Extra control-plane identities (CSV of `namespace:name` SA shorthands or full `system:` usernames) allowed to CREATE Flux-labelled derived resources and DELETE Flux-applied resources; merged with built-in defaults |
+| `--enable-pprof` | `false` | Expose `/debug/pprof/*` handlers on the metrics server port (disabled by default; env: `ENABLE_PPROF`) |
+| `--default-reconciler-sa` | `flux-reconciler` | CSV of fallback reconciler SA names accepted in the owning namespace when `.spec.serviceAccountName` is unset or the owner is unreadable; set to `""` to disable fallback (env: `DEFAULT_RECONCILER_SA`) |
 | `--enable-leader-election` | `false` | Enable leader election (the deploy overlays set this `true`) |
 | `--leader-election-lease-duration` | `35s` | Interval non-leader candidates wait before force-acquiring leadership |
 | `--leader-election-renew-deadline` | `30s` | Duration the leader retries refreshing leadership before giving up |
@@ -211,8 +213,8 @@ curl http://localhost:8080/metrics
 
 The manager is built on [`github.com/fluxcd/pkg/runtime`](https://github.com/fluxcd/pkg/runtime)
 option structs (logger, leader election, pprof, probes, events) with `spf13/pflag`. Leader
-election is opt-in (only the leader updates the VWC); pprof is served
-on the metrics port; Kubernetes Events are emitted on the VWC controller.
+election is opt-in (only the leader updates the VWC); pprof is disabled by default
+(`--enable-pprof=true` exposes it on the metrics port); Kubernetes Events are emitted on the VWC controller.
 
 ### Environment Variables
 
@@ -222,32 +224,37 @@ Override defaults via environment variables:
 - `WEBHOOK_NAME` — Override ValidatingWebhookConfiguration name
 - `VWC_RESYNC_INTERVAL` — Override the ValidatingWebhookConfiguration resync interval (`DISCOVERY_INTERVAL` is the deprecated alias)
 - `SYSTEM_CONTROLLER_SAS` — Extra control-plane identities (CSV of `namespace:name` or full `system:` usernames) allowed to CREATE derived resources and DELETE Flux-applied ones
+- `ENABLE_PPROF` — Set to `true` to expose `/debug/pprof/*` on the metrics port (default `false`)
+- `DEFAULT_RECONCILER_SA` — Override or disable (`""`) the multi-tenant fallback reconciler SA list (default `flux-reconciler`)
 
 ### Bypass Mechanisms
 
 #### 1. The Owning Flux Controller (Automatic)
 
-Requests from the Flux controller that owns the resource are allowed:
-- `kustomize-controller`
-- `helm-controller`
-- `source-controller`
-- `notification-controller`
-- `image-reflector-controller`
-- `image-automation-controller`
+Requests from the matching core Flux reconciler in the Flux namespace are allowed:
+- `kustomize-controller` (for Kustomization-owned resources)
+- `helm-controller` (for HelmRelease-owned resources)
+
+Non-reconciling Flux controllers (`source-controller`, `notification-controller`,
+`image-reflector-controller`, `image-automation-controller`) do not bypass drift
+prevention on managed workloads.
 
 Ownership is checked, not just identity: a Flux controller acting on a resource
 whose labels name a *different* owner is denied (`denied_wrong_flux_controller`),
-which is how dual-ownership shows up — see
-[Ownership Conflict Detection](#core-capabilities).
+unless the existing resource carries `fluxcd.io/drift-prevention-bypass: disabled`
+or (for Kustomization-owned resources) `kustomize.toolkit.fluxcd.io/reconcile: disabled`
+to enable a deliberate hand-off — see [Ownership Conflict Detection](#core-capabilities).
+Initial adoption of an unlabelled resource by Flux is allowed without recording a
+conflict.
 
 In **multi-tenant** setups Flux reconciles via an impersonated per-tenant service
 account. The webhook resolves the legitimate identity dynamically: it reads
 `.spec.serviceAccountName` from the owning Kustomization/HelmRelease and accepts
 `system:serviceaccount:<owner-ns>:<that-sa>`. If the owner cannot be read or sets
-no service account, it falls back to the built-in names (default
-`flux-reconciler`) — accepted **only in the owner's namespace** (the namespace
-carried by the object's Flux labels), so a look-alike service account in any
-other namespace does not qualify.
+no service account, it falls back to `--default-reconciler-sa` (default
+`flux-reconciler`; set to `""` to disable fallback completely) — accepted **only
+in the owner's namespace** (the namespace carried by the object's Flux labels), so
+a look-alike service account in any other namespace does not qualify.
 
 #### 2. Bypass Annotation
 

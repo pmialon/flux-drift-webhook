@@ -72,6 +72,8 @@ func isOwnerGVK(gvk schema.GroupVersionKind) bool {
 	return false
 }
 
+const kindNamespace = "Namespace"
+
 // NamespaceMetadata returns the object the handler uses for cached Namespace
 // reads: a PartialObjectMetadata, which the controller-runtime cache serves
 // from a metadata-only informer (PartialObjectMetadata list+watch). The
@@ -81,7 +83,7 @@ func NamespaceMetadata() *metav1.PartialObjectMetadata {
 	return &metav1.PartialObjectMetadata{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "v1",
-			Kind:       "Namespace",
+			Kind:       kindNamespace,
 		},
 	}
 }

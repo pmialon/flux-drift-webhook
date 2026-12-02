@@ -21,10 +21,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,6 +80,8 @@ func main() {
 		failurePolicy           string
 		webhookTimeout          int32
 		extraExcludedNamespaces string
+		enablePprof             bool
+		defaultReconcilerSA     string
 
 		leaderElectionOptions leaderelection.Options
 		loggerOptions         logger.Options
@@ -90,6 +94,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	enablePprofDefault, err := getEnvBool("ENABLE_PPROF", false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	defaultReconcilerSADefault := getEnvAllowEmpty("DEFAULT_RECONCILER_SA", strings.Join(config.FluxReconcilerServiceAccounts(), ","))
 
 	flag.IntVar(&webhookPort, "webhook-port", config.DefaultWebhookPort, "Webhook server port")
 	flag.StringVar(&metricsAddr, "metrics-bind-addr", ":8080", "Metrics endpoint address")
@@ -120,6 +130,12 @@ func main() {
 		"CSV of extra namespaces appended to the VWC namespaceSelector exclusion list "+
 			"(after kube-system, kube-public, kube-node-lease and the Flux namespace); "+
 			"must match the deployed manifest order")
+	flag.BoolVar(&enablePprof, "enable-pprof", enablePprofDefault,
+		"Expose /debug/pprof/* handlers on the metrics server port (disabled by default)")
+	flag.StringVar(&defaultReconcilerSA, "default-reconciler-sa", defaultReconcilerSADefault,
+		"CSV of fallback reconciler service account names accepted in the owning "+
+			"Kustomization/HelmRelease namespace when .spec.serviceAccountName is unset "+
+			"or the owner is unreadable; set to empty string to disable fallback")
 
 	leaderElectionOptions.BindFlags(flag.CommandLine)
 	loggerOptions.BindFlags(flag.CommandLine)
@@ -170,6 +186,13 @@ func main() {
 	restConfig.QPS = kubeAPIQPS
 	restConfig.Burst = kubeAPIBurst
 
+	metricsOptions := metricsserver.Options{
+		BindAddress: metricsAddr,
+	}
+	if enablePprof {
+		metricsOptions.ExtraHandlers = pprof.GetHandlers()
+	}
+
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme: scheme,
 		// Serve unstructured reads (owning Kustomization/HelmRelease lookups)
@@ -180,15 +203,13 @@ func main() {
 		// handler reads (owners stripped to three fields, namespaces
 		// metadata-only, managedFields dropped everywhere). See
 		// webhookhandler.CacheOptions and the "Resource sizing" README section.
-		Cache: webhookhandler.CacheOptions(),
-		Metrics: metricsserver.Options{
-			BindAddress:   metricsAddr,
-			ExtraHandlers: pprof.GetHandlers(),
-		},
+		Cache:                  webhookhandler.CacheOptions(),
+		Metrics:                metricsOptions,
 		HealthProbeBindAddress: healthAddr,
 		WebhookServer: webhook.NewServer(webhook.Options{
 			Port:    webhookPort,
 			CertDir: certDir,
+			TLSOpts: []func(*tls.Config){configureWebhookTLS},
 		}),
 		LeaderElection:                leaderElectionOptions.Enable,
 		LeaderElectionID:              "flux-drift-webhook-leader",
@@ -211,6 +232,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	reconcilerFallbackSAs := splitCSV(defaultReconcilerSA)
+	if reconcilerFallbackSAs == nil {
+		// Pass a non-nil empty slice so an explicit --default-reconciler-sa=""
+		// disables fallback instead of triggering the handler's nil-default.
+		reconcilerFallbackSAs = []string{}
+	}
+
 	handler := &webhookhandler.DriftPreventionHandler{
 		Log:                   log.WithName("webhook"),
 		FluxNamespace:         fluxNamespace,
@@ -221,6 +249,7 @@ func main() {
 		NamespaceFetchTimeout: namespaceFetchTimeout,
 		Client:                mgr.GetClient(),
 		SystemControllerSAs:   effectiveSystemSAs,
+		ReconcilerFallbackSAs: reconcilerFallbackSAs,
 	}
 
 	mgr.GetWebhookServer().Register(config.WebhookPath, &webhook.Admission{Handler: handler})
@@ -432,6 +461,41 @@ func getEnv(key, defaultValue string) string {
 		return v
 	}
 	return defaultValue
+}
+
+// getEnvAllowEmpty returns the value of key when set in the environment
+// (including an explicit empty string ""), and defaultValue only when unset.
+func getEnvAllowEmpty(key, defaultValue string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return defaultValue
+}
+
+func getEnvBool(key string, defaultValue bool) (bool, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultValue, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean %q for %s: %w", v, key, err)
+	}
+	return b, nil
+}
+
+// configureWebhookTLS enforces TLS 1.2+ with modern AEAD ECDHE cipher suites
+// on the webhook server listener (TLS 1.3 cipher suites are managed by Go).
+func configureWebhookTLS(cfg *tls.Config) {
+	cfg.MinVersion = tls.VersionTLS12
+	cfg.CipherSuites = []uint16{
+		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+	}
 }
 
 func getEnvDuration(key string, defaultValue time.Duration) (time.Duration, error) {

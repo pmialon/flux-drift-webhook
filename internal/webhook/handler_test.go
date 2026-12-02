@@ -2068,3 +2068,268 @@ func TestHandle_NonExcludedGroupStillGuarded(t *testing.T) {
 		t.Error("DELETE of a Flux-applied resource outside the excluded groups must still be denied")
 	}
 }
+
+// --- Lot P0 security & admission hardening regression tests ---
+
+func TestHandle_CreateSpoofedFluxFieldManagerDenied(t *testing.T) {
+	// Even if an operator creates a derived object absent from inventory (or
+	// carrying an ownerReference), spoofing a Flux SSA fieldManager on CREATE
+	// must be denied as tampering.
+	handler := newHandlerWithOwnerInventory(t, "default_other-cm__ConfigMap")
+	raw := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), nil)
+	req := createAdmissionRequest(admissionv1.Create, runtime.RawExtension{Raw: raw}, "default", "test-pod")
+	req.UserInfo = vmOperatorUser()
+
+	resp := handler.Handle(context.Background(), req)
+	if resp.Allowed {
+		t.Fatal("expected denied for non-Flux CREATE carrying a Flux SSA fieldManager")
+	}
+	if !strings.Contains(resp.Result.Message, "spoof") {
+		t.Errorf("expected spoof message, got: %s", resp.Result.Message)
+	}
+}
+
+func TestHandle_UpdateSpoofedFluxFieldManagerDenied(t *testing.T) {
+	t.Run("injecting Flux fieldManager on inherited-label object denied", func(t *testing.T) {
+		handler := newTestHandler()
+		oldRaw := buildTestJSON(fluxKustomizeLabels, nil, nil, map[string]interface{}{"template": "a"})
+		newRaw := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "a"})
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		req.UserInfo = adminUser()
+
+		resp := handler.Handle(context.Background(), req)
+		if resp.Allowed {
+			t.Fatal("expected denied when non-Flux UPDATE injects Flux SSA fieldManager")
+		}
+	})
+
+	t.Run("expanding Flux fieldManager fields denied", func(t *testing.T) {
+		handler := newTestHandler()
+		expandedMF := []metav1.ManagedFieldsEntry{{
+			Manager:   "kustomize-controller",
+			Operation: metav1.ManagedFieldsOperationApply,
+			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:template":{},"f:extra":{}}}`),
+		}}
+		oldRaw := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "a"})
+		newRaw := buildTestJSON(fluxKustomizeLabels, nil, expandedMF, map[string]interface{}{"template": "a"})
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		req.UserInfo = adminUser()
+
+		resp := handler.Handle(context.Background(), req)
+		if resp.Allowed {
+			t.Fatal("expected denied when non-Flux UPDATE expands Flux SSA fieldManager")
+		}
+	})
+}
+
+func TestHandle_UpdateLabelSwapDeniedEvenWithIgnore(t *testing.T) {
+	// Even with a broad .spec.ignore rule covering /metadata/labels or root "",
+	// a non-Flux UPDATE must never be able to strip or swap Flux ownership labels
+	// or wipe managedFields on untouched fields.
+	t.Run("label swap blocked despite /metadata/labels ignore", func(t *testing.T) {
+		handler := newHandlerWithOwnerIgnore(t, ignoreEntry(nil, "/metadata/labels"))
+		hijackedLabels := map[string]string{
+			config.KustomizeLabelName:      "attacker-ks",
+			config.KustomizeLabelNamespace: "attacker-ns",
+		}
+		oldRaw := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:1.0", 1)
+		newRaw := deploymentJSON(hijackedLabels, realisticDeploymentManagedFields(), "nginx:1.0", 1)
+		resp := handler.Handle(context.Background(), deploymentUpdateRequest(oldRaw, newRaw))
+		if resp.Allowed {
+			t.Fatal("expected denied: .spec.ignore must not allow modifying Flux ownership labels")
+		}
+	})
+
+	t.Run("root ignore cannot waive wiping managedFields on untouched fields", func(t *testing.T) {
+		handler := newHandlerWithOwnerIgnore(t, ignoreEntry(nil, ""))
+		oldRaw := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:1.0", 1)
+		// Only replicas changed (not managed by Flux), while managedFields is wiped!
+		newRaw := deploymentJSON(fluxKustomizeLabels, nil, "nginx:1.0", 2)
+		resp := handler.Handle(context.Background(), deploymentUpdateRequest(oldRaw, newRaw))
+		if resp.Allowed {
+			t.Fatal("expected denied: root ignore must not waive wiping Flux managedFields on untouched fields")
+		}
+	})
+}
+
+func TestHandle_CreateNamespaceInventoryIDAndLabelFilter(t *testing.T) {
+	t.Run("inventory veto matches cluster-scoped _<name>__Namespace id", func(t *testing.T) {
+		handler := newHandlerWithOwnerInventory(t, "_tenant-a__Namespace")
+		nsObj := map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Namespace",
+			"metadata": map[string]interface{}{
+				"name":   "tenant-a",
+				"labels": fluxKustomizeLabels,
+			},
+		}
+		raw, _ := json.Marshal(nsObj)
+		req := admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				UID:       "test-uid",
+				Operation: admissionv1.Create,
+				// The Kubernetes API server sets req.Namespace to the Namespace's own name.
+				Namespace: "tenant-a",
+				Name:      "tenant-a",
+				Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Namespace"},
+				Object:    runtime.RawExtension{Raw: raw},
+				UserInfo:  vmOperatorUser(),
+			},
+		}
+		resp := handler.Handle(context.Background(), req)
+		if resp.Allowed {
+			t.Fatal("expected denied: Namespace id _tenant-a__Namespace is in owner inventory")
+		}
+		if !strings.Contains(resp.Result.Message, "inventory") {
+			t.Errorf("expected inventory squat message, got: %s", resp.Result.Message)
+		}
+	})
+
+	t.Run("CREATE Namespace evaluates --namespace-label from request payload", func(t *testing.T) {
+		handler := newHandlerWithOwnerInventory(t, "_tenant-b__Namespace")
+		handler.NamespaceLabel = "drift-prevention"
+		handler.NamespaceLabelValue = "enabled"
+
+		// Unlabelled namespace: excluded by --namespace-label filter without cache Get.
+		unlabelled, _ := json.Marshal(map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Namespace",
+			"metadata": map[string]interface{}{
+				"name":   "tenant-b",
+				"labels": fluxKustomizeLabels,
+			},
+		})
+		req := admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				UID:       "test-uid",
+				Operation: admissionv1.Create,
+				Namespace: "tenant-b",
+				Name:      "tenant-b",
+				Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: "Namespace"},
+				Object:    runtime.RawExtension{Raw: unlabelled},
+				UserInfo:  adminUser(),
+			},
+		}
+		if resp := handler.Handle(context.Background(), req); !resp.Allowed {
+			t.Fatalf("expected unlabelled Namespace CREATE to be skipped by namespace filter, got denied: %s", resp.Result.Message)
+		}
+
+		// Labelled namespace: in scope and caught by inventory veto.
+		labelledLabels := map[string]string{
+			config.KustomizeLabelName:      "my-app",
+			config.KustomizeLabelNamespace: "flux-system",
+			"drift-prevention":             "enabled",
+		}
+		labelled, _ := json.Marshal(map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Namespace",
+			"metadata": map[string]interface{}{
+				"name":   "tenant-b",
+				"labels": labelledLabels,
+			},
+		})
+		req.Object = runtime.RawExtension{Raw: labelled}
+		if resp := handler.Handle(context.Background(), req); resp.Allowed {
+			t.Fatal("expected labelled Namespace CREATE in inventory to be denied")
+		}
+	})
+}
+
+func TestHandle_FluxAdoptionAndCrossControllerHandOff(t *testing.T) {
+	t.Run("initial adoption by kustomize-controller allowed without conflict", func(t *testing.T) {
+		handler := newTestHandler()
+		oldRaw := buildTestJSON(nil, nil, nil, map[string]interface{}{"template": "a"})
+		newRaw := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "a"})
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		req.UserInfo = fluxControllerUserInfo
+
+		if got := recordedDecision(t, handler, req); got != ReasonAllowedOwningFluxController {
+			t.Errorf("decision = %q, want %q", got, ReasonAllowedOwningFluxController)
+		}
+	})
+
+	t.Run("hand-off allowed when old object has reconcile disabled", func(t *testing.T) {
+		handler := newTestHandler()
+		oldRaw := buildTestJSON(fluxKustomizeLabels, reconcileDisabledAnnotations, fluxKustomizeManagedFields(), nil)
+		newRaw := buildTestJSON(fluxHelmLabels, reconcileDisabledAnnotations, fluxKustomizeManagedFields(), nil)
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		req.UserInfo = helmControllerUserInfo
+
+		if got := recordedDecision(t, handler, req); got != ReasonAllowedReconcileDisabled {
+			t.Errorf("decision = %q, want %q", got, ReasonAllowedReconcileDisabled)
+		}
+	})
+
+	t.Run("helm-controller taking over Kustomization object denied as wrong Flux controller", func(t *testing.T) {
+		handler := newTestHandler()
+		oldRaw := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), nil)
+		newRaw := buildTestJSON(fluxHelmLabels, nil, fluxKustomizeManagedFields(), nil)
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		req.UserInfo = helmControllerUserInfo
+
+		if got := recordedDecision(t, handler, req); got != ReasonDeniedWrongFluxController {
+			t.Errorf("decision = %q, want %q", got, ReasonDeniedWrongFluxController)
+		}
+	})
+
+	t.Run("source-controller cannot bypass Kustomization protection", func(t *testing.T) {
+		handler := newTestHandler()
+		oldRaw := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "a"})
+		newRaw := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "b"})
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		req.UserInfo = authenticationv1.UserInfo{
+			Username: "system:serviceaccount:flux-system:source-controller",
+			Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:flux-system"},
+		}
+
+		resp := handler.Handle(context.Background(), req)
+		if resp.Allowed {
+			t.Fatal("expected denied: source-controller must not bypass Kustomization drift protection")
+		}
+	})
+
+	t.Run("dual-labelled object allows owning helm-controller when labels stay unchanged", func(t *testing.T) {
+		handler := newTestHandler()
+		dualLabels := map[string]string{
+			config.KustomizeLabelName:      "umbrella",
+			config.KustomizeLabelNamespace: "flux-system",
+			config.HelmLabelName:           "my-release",
+			config.HelmLabelNamespace:      "flux-system",
+		}
+		oldRaw := buildTestJSON(dualLabels, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "a"})
+		newRaw := buildTestJSON(dualLabels, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "b"})
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		req.UserInfo = helmControllerUserInfo
+
+		if resp := handler.Handle(context.Background(), req); !resp.Allowed {
+			t.Fatalf("expected allowed for helm-controller on dual-labelled object, got denied: %s", resp.Result.Message)
+		}
+	})
+
+	t.Run("empty ReconcilerFallbackSAs disables flux-reconciler fallback", func(t *testing.T) {
+		handler := newTestHandler()
+		handler.ReconcilerFallbackSAs = []string{} // explicit non-nil empty disables fallback
+		oldRaw := buildTestJSON(map[string]string{
+			config.KustomizeLabelName:      "tenant-app",
+			config.KustomizeLabelNamespace: "tenant-a",
+		}, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "a"})
+		newRaw := buildTestJSON(map[string]string{
+			config.KustomizeLabelName:      "tenant-app",
+			config.KustomizeLabelNamespace: "tenant-a",
+		}, nil, fluxKustomizeManagedFields(), map[string]interface{}{"template": "b"})
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "tenant-a", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		req.UserInfo = saUser("system:serviceaccount:tenant-a:flux-reconciler")
+
+		if resp := handler.Handle(context.Background(), req); resp.Allowed {
+			t.Fatal("expected denied when ReconcilerFallbackSAs is explicitly empty")
+		}
+	})
+}

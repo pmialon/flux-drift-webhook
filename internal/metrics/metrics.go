@@ -125,38 +125,50 @@ func NewMetricsWithRegistry(reg prometheus.Registerer) *Metrics {
 }
 
 // RecordRequest increments the processed-requests counter for the given
-// operation and admission decision.
+// operation and admission decision. Nil-safe.
 func (m *Metrics) RecordRequest(operation, decision string) {
-	m.requestsTotal.WithLabelValues(operation, decision).Inc()
+	if m == nil || m.requestsTotal == nil {
+		return
+	}
+	m.requestsTotal.WithLabelValues(sanitizeOperation(operation), decision).Inc()
 }
 
 // RecordDenial increments the denied-requests counter for the given operation
-// and resource kind.
+// and resource kind. Nil-safe.
 func (m *Metrics) RecordDenial(operation, kind string) {
-	m.denialsTotal.WithLabelValues(operation, kind).Inc()
+	if m == nil || m.denialsTotal == nil {
+		return
+	}
+	m.denialsTotal.WithLabelValues(sanitizeOperation(operation), sanitizeKind(kind)).Inc()
 }
 
 // RecordOwnershipConflict increments the ownership-conflict counter for a
 // resource kind whose Flux owner labels flipped from previousOwner to newOwner
 // (both "<namespace>/<name>"). This surfaces dual/multiple ownership: two Flux
-// reconcilers fighting over the same resource.
+// reconcilers fighting over the same resource. Nil-safe.
 func (m *Metrics) RecordOwnershipConflict(kind, previousOwner, newOwner string) {
-	m.ownershipConflictsTotal.WithLabelValues(kind, previousOwner, newOwner).Inc()
+	if m == nil || m.ownershipConflictsTotal == nil {
+		return
+	}
+	m.ownershipConflictsTotal.WithLabelValues(sanitizeKind(kind), previousOwner, newOwner).Inc()
 }
 
 // RecordOwnerLookupError increments the owner-lookup failure counter for the
 // given owner kind (Kustomization or HelmRelease). Nil-safe: handler helpers
 // are exercised in tests without a Metrics instance.
 func (m *Metrics) RecordOwnerLookupError(ownerKind string) {
-	if m == nil {
+	if m == nil || m.ownerLookupErrorsTotal == nil {
 		return
 	}
 	m.ownerLookupErrorsTotal.WithLabelValues(ownerKind).Inc()
 }
 
 // RecordConfigUpdate increments the VWC update counter for the given status
-// ("success" or "error").
+// ("success" or "error"). Nil-safe.
 func (m *Metrics) RecordConfigUpdate(status string) {
+	if m == nil || m.configUpdatesTotal == nil {
+		return
+	}
 	m.configUpdatesTotal.WithLabelValues(status).Inc()
 }
 
@@ -167,16 +179,50 @@ type Timer struct {
 	operation string
 }
 
-// StartTimer returns a running Timer for the given operation.
+// StartTimer returns a running Timer for the given operation. Nil-safe.
 func (m *Metrics) StartTimer(operation string) *Timer {
+	if m == nil || m.latencySeconds == nil {
+		return &Timer{}
+	}
 	return &Timer{
 		start:     time.Now(),
 		histogram: m.latencySeconds,
-		operation: operation,
+		operation: sanitizeOperation(operation),
 	}
 }
 
 // ObserveDuration records the elapsed time since the Timer was started.
 func (t *Timer) ObserveDuration() {
+	if t == nil || t.histogram == nil {
+		return
+	}
 	t.histogram.WithLabelValues(t.operation).Observe(time.Since(t.start).Seconds())
+}
+
+// sanitizeOperation bounds the Prometheus operation label to the four standard
+// AdmissionReview operations plus UNKNOWN.
+func sanitizeOperation(op string) string {
+	switch op {
+	case "CREATE", "UPDATE", "DELETE", "CONNECT":
+		return op
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// sanitizeKind bounds the Prometheus kind label to valid Kubernetes Kind tokens
+// (1..63 ASCII alphanumeric characters), preventing unbounded label cardinality
+// from malformed or crafted admission requests.
+func sanitizeKind(kind string) string {
+	if len(kind) == 0 || len(kind) > 63 {
+		return "<unknown>"
+	}
+	for i := 0; i < len(kind); i++ {
+		c := kind[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum {
+			return "<unknown>"
+		}
+	}
+	return kind
 }

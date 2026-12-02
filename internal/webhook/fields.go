@@ -66,6 +66,71 @@ func FluxManagedFields(managedFields []metav1.ManagedFieldsEntry) (*fieldpath.Se
 	return result, nil
 }
 
+// HasFluxApplyManager reports whether any managedFields entry records a
+// Server-Side Apply operation under a Flux field manager name
+// (kustomize-controller or helm-controller, with optional version suffix).
+func HasFluxApplyManager(managedFields []metav1.ManagedFieldsEntry) bool {
+	for _, mf := range managedFields {
+		if mf.Operation == metav1.ManagedFieldsOperationApply && isFluxFieldManager(mf.Manager) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckFluxManagedFieldsTampering detects whether a non-Flux UPDATE introduced
+// a new Flux SSA field manager entry or expanded an existing Flux field
+// manager's FieldsV1 set compared to oldMF (for example via
+// kubectl apply --server-side --field-manager=kustomize-controller).
+//
+// If a Flux Apply manager present in newMF did not exist in oldMF, its manager
+// name is returned in spoofedManager. If an existing Flux Apply manager gained
+// field ownership in newMF, those added paths are returned in added. Malformed
+// FieldsV1 returns a non-nil error so callers fail closed.
+func CheckFluxManagedFieldsTampering(
+	oldMF, newMF []metav1.ManagedFieldsEntry,
+) (added *fieldpath.Set, spoofedManager string, err error) {
+	oldByManager := make(map[string]*fieldpath.Set)
+	for _, mf := range oldMF {
+		if mf.Operation != metav1.ManagedFieldsOperationApply || !isFluxFieldManager(mf.Manager) {
+			continue
+		}
+		fields := fieldpath.NewSet()
+		if mf.FieldsV1 != nil {
+			if err := fields.FromJSON(strings.NewReader(mf.FieldsV1.GetRawString())); err != nil {
+				return nil, "", err
+			}
+		}
+		if prev, exists := oldByManager[mf.Manager]; exists {
+			oldByManager[mf.Manager] = prev.Union(fields)
+		} else {
+			oldByManager[mf.Manager] = fields
+		}
+	}
+
+	added = fieldpath.NewSet()
+	for _, mf := range newMF {
+		if mf.Operation != metav1.ManagedFieldsOperationApply || !isFluxFieldManager(mf.Manager) {
+			continue
+		}
+		newFields := fieldpath.NewSet()
+		if mf.FieldsV1 != nil {
+			if err := newFields.FromJSON(strings.NewReader(mf.FieldsV1.GetRawString())); err != nil {
+				return nil, "", err
+			}
+		}
+		oldFields, exists := oldByManager[mf.Manager]
+		if !exists {
+			return nil, mf.Manager, nil
+		}
+		if diff := newFields.Difference(oldFields); !diff.Empty() {
+			added = added.Union(diff)
+		}
+	}
+
+	return added, "", nil
+}
+
 // isFluxFieldManager matches exact name or name with version suffix
 // (e.g. "kustomize-controller/v2.0.0").
 func isFluxFieldManager(manager string) bool {

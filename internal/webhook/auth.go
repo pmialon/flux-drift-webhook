@@ -55,6 +55,28 @@ func IsFluxController(userInfo authenticationv1.UserInfo, fluxNamespace string) 
 	return ns == fluxNamespace && slices.Contains(config.FluxServiceAccounts(), name)
 }
 
+// IsOwningFluxController reports whether the request comes from the specific
+// core Flux controller responsible for managedBy running in fluxNamespace:
+// kustomize-controller for Kustomization-owned objects and helm-controller for
+// HelmRelease-owned objects. Non-reconciling Flux controllers (such as
+// source-controller or notification-controller) and mismatched controllers do
+// not match.
+func IsOwningFluxController(userInfo authenticationv1.UserInfo, fluxNamespace, managedBy string) bool {
+	ns, name, ok := ParseServiceAccount(userInfo)
+	if !ok || ns != fluxNamespace {
+		return false
+	}
+
+	switch managedBy {
+	case ManagedByKustomization:
+		return name == FluxKustomizeManager
+	case ManagedByHelmRelease:
+		return name == FluxHelmManager
+	default:
+		return false
+	}
+}
+
 // IsSystemController reports whether userInfo is a recognised Kubernetes
 // control-plane controller that legitimately acts on Flux-labelled objects as
 // part of normal cluster lifecycle: creating resources that merely inherit a

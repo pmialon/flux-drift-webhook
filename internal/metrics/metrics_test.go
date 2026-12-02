@@ -110,3 +110,26 @@ func TestTimerObserveDuration(t *testing.T) {
 		t.Error("expected histogram to have observations")
 	}
 }
+
+func TestSanitizeLabels(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMetricsWithRegistry(reg)
+
+	m.RecordRequest("ARBITRARY_OP", "allowed_not_managed")
+	if got := testutil.ToFloat64(m.requestsTotal.WithLabelValues("UNKNOWN", "allowed_not_managed")); got != 1 {
+		t.Errorf("sanitized operation count = %v, want 1", got)
+	}
+
+	m.RecordDenial("UPDATE", "bad/kind;inject")
+	if got := testutil.ToFloat64(m.denialsTotal.WithLabelValues("UPDATE", "<unknown>")); got != 1 {
+		t.Errorf("sanitized kind count = %v, want 1", got)
+	}
+
+	// Nil receiver must not panic.
+	var nilMetrics *Metrics
+	nilMetrics.RecordRequest("UPDATE", "allowed_not_managed")
+	nilMetrics.RecordDenial("UPDATE", "Pod")
+	nilMetrics.RecordOwnershipConflict("Pod", "a/b", "c/d")
+	nilMetrics.RecordConfigUpdate("success")
+	nilMetrics.StartTimer("UPDATE").ObserveDuration()
+}

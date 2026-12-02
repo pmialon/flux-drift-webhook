@@ -64,6 +64,23 @@ func TestGetFluxManagementInfo(t *testing.T) {
 			},
 			wantManaged: false,
 		},
+		{
+			name: "empty kustomize name falls through to helm label",
+			labels: map[string]string{
+				config.KustomizeLabelName: "",
+				config.HelmLabelName:      "my-release",
+				config.HelmLabelNamespace: "flux-system",
+			},
+			wantManaged: true,
+			wantBy:      ManagedByHelmRelease,
+		},
+		{
+			name: "empty kustomize name alone is unmanaged",
+			labels: map[string]string{
+				config.KustomizeLabelName: "",
+			},
+			wantManaged: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -76,6 +93,25 @@ func TestGetFluxManagementInfo(t *testing.T) {
 				t.Errorf("ManagedBy = %v, want %v", info.ManagedBy, tt.wantBy)
 			}
 		})
+	}
+}
+
+func TestGetAllFluxManagementInfos(t *testing.T) {
+	dual := map[string]string{
+		config.KustomizeLabelName:      "umbrella",
+		config.KustomizeLabelNamespace: "flux-system",
+		config.HelmLabelName:           "app-release",
+		config.HelmLabelNamespace:      "apps",
+	}
+	infos := GetAllFluxManagementInfos(dual)
+	if len(infos) != 2 {
+		t.Fatalf("GetAllFluxManagementInfos() returned %d infos, want 2", len(infos))
+	}
+	if infos[0].ManagedBy != ManagedByKustomization || infos[0].ControllerName != "umbrella" {
+		t.Errorf("infos[0] = %+v, want Kustomization umbrella", infos[0])
+	}
+	if infos[1].ManagedBy != ManagedByHelmRelease || infos[1].ControllerName != "app-release" {
+		t.Errorf("infos[1] = %+v, want HelmRelease app-release", infos[1])
 	}
 }
 
