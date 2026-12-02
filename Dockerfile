@@ -26,10 +26,12 @@ COPY internal/ internal/
 
 ARG TARGETPLATFORM
 ARG TARGETARCH
+ARG VERSION=dev
+ARG COMMIT=unknown
 
 # Build the webhook for the target platform (static, no CGO)
 ENV CGO_ENABLED=0
-RUN xx-go build -trimpath -ldflags="-w -s" -o webhook ./cmd/webhook
+RUN xx-go build -trimpath -ldflags="-w -s -X main.version=${VERSION} -X main.commit=${COMMIT}" -o webhook ./cmd/webhook
 
 # Runtime stage — distroless static, non-root. The `nonroot` tag carries no
 # version at all: without the digest every build silently pulls whatever

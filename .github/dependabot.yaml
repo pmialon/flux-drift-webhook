@@ -5,7 +5,7 @@ updates:
     labels: ["dependencies"]
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     groups:
       flux-deps:
         patterns:
@@ -23,11 +23,12 @@ updates:
           - "sigs.k8s.io/*"
     allow:
       - dependency-type: "direct"
+      - dependency-name: "golang.org/x/*"
   - package-ecosystem: "github-actions"
     labels: ["dependencies"]
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     groups:
       ci:
         patterns:
@@ -36,7 +37,7 @@ updates:
     labels: ["dependencies"]
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     groups:
       docker:
         patterns:

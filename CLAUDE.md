@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This repository contains **flux-drift-webhook**, a Kubernetes Validating Admission Webhook that prevents manual drift on FluxCD-managed resources. It is inspired by Google Config Sync's drift prevention feature.
 
-The webhook dynamically discovers all Kubernetes API GroupVersions and protects resources labelled by:
+The webhook protects resources cluster-wide via a static wildcard rule + CEL `matchConditions` (covering all API groups, versions, resources, and scopes, including newly installed CRDs) for objects labelled by:
 - **Kustomization**: `kustomize.toolkit.fluxcd.io/name` and `kustomize.toolkit.fluxcd.io/namespace`
 - **HelmRelease**: `helm.toolkit.fluxcd.io/name` and `helm.toolkit.fluxcd.io/namespace`
 
@@ -16,28 +16,35 @@ The webhook dynamically discovers all Kubernetes API GroupVersions and protects 
 flux-drift-webhook/
 ├── cmd/webhook/main.go                 # Entry point (fluxcd/pkg/runtime option structs + controller-runtime)
 ├── internal/
-│   ├── config/config.go                # Constants (labels, annotations, ports)
+│   ├── config/config.go                # Constants (labels, annotations, ports, namespace exclusions)
 │   ├── controller/
 │   │   ├── webhook_config.go                       # Controller updating ValidatingWebhookConfiguration
 │   │   ├── suite_test.go                           # envtest suite bootstrap (build tag: integration)
-│   │   └── webhook_config_integration_test.go      # envtest integration tests (build tag: integration)
+│   │   ├── webhook_config_integration_test.go      # envtest VWC SSA + CEL integration tests
+│   │   └── webhook_admission_integration_test.go   # envtest live TLS AdmissionReview integration tests
 │   ├── metrics/metrics.go              # Prometheus metrics
 │   └── webhook/
 │       ├── handler.go                  # Main admission logic
 │       ├── fields.go                   # SSA managedFields extraction and diff
-│       ├── auth.go                     # Flux service account detection
-│       ├── labels.go                   # Flux labels detection
-│       └── fuzz_test.go                # Native Go fuzz targets
+│       ├── ignore.go                   # Kustomization .spec.ignore & HelmRelease .spec.driftDetection.ignore
+│       ├── cache.go                    # Cache diet (StripOwnerForCache, metadata-only Namespaces)
+│       ├── reasons.go                  # Machine-readable decision reason constants
+│       ├── auth.go                     # Flux service account & system controller detection
+│       ├── labels.go                   # Flux labels & bypass annotation detection
+│       └── fuzz_test.go                # 8 native Go fuzz targets
+├── charts/flux-drift-webhook/          # Official Helm chart (published as OCI artefact)
 ├── deploy/
 │   ├── base/                           # Kustomize base manifests (incl. PDB, PodMonitor, PrometheusRule)
 │   └── overlays/
 │       ├── dev/                        # Audit-only mode
 │       └── prod/                       # Enforce mode
 ├── e2e/
-│   ├── run-e2e.sh                      # E2E test script (kind cluster)
-│   └── test-webhook.sh                 # Integration tests against live webhook
-├── .github/workflows/                  # CI and release (GitHub Actions)
+│   ├── run-e2e.sh                      # E2E test script (kind: audit, enforce, Helm install + helm test)
+│   ├── test-webhook.sh                 # Integration tests against live webhook (audit mode)
+│   └── test-enforce.sh                 # Enforce-mode tests (E1–E16, H1–H5)
+├── .github/workflows/                  # CI, weekly CVE/govulncheck scan, and release (GitHub Actions)
 ├── .golangci.yml                       # golangci-lint configuration
+├── .dockerignore
 ├── Dockerfile
 ├── Makefile
 └── go.mod
@@ -212,8 +219,10 @@ Leader election is **opt-in** (default off) and driven by the `fluxcd/pkg/runtim
 - **Leader election**: `leaderelection.Options` (see above)
 - **pprof**: opt-in via `--enable-pprof` (`ENABLE_PPROF`, default `false`); when enabled, `pprof.GetHandlers()` is registered on the metrics server port
 - **TLS**: webhook server listener enforces TLS 1.2+ with modern AEAD ECDHE cipher suites (`configureWebhookTLS`)
-- **Probes**: `probes.SetupChecks` (ping only), plus two `readyz` checks — `webhook-server`, gated on the webhook server's `StartedChecker()` so the pod only reports Ready once the TLS listener is serving, and `cache-sync`, gated on the informer caches having completed their initial sync. controller-runtime deliberately starts the webhook server **before** the caches, so without the second check the pod takes admission traffic while every cache-backed lookup still fails — and those are fail-closed (namespace-terminating cascades, CREATE inventory, tenant SA resolution). The `cachesSynced` runnable reports `NeedLeaderElection() == false` so it runs on every replica; a bare `Runnable` would land in the leader-election group and leave non-leaders permanently unready
-- **Informer pre-warm**: `warmInformerCaches` registers the informers the handler reads (`webhook.CachedObjectTypes()`: Namespace as `PartialObjectMetadata`, Kustomization, HelmRelease) before `mgr.Start`, so they are covered by the initial cache sync instead of being created lazily by the first request that needs them. A type whose CRD is absent (e.g. no helm-controller) is skipped with a warning, not fatal
+- **Probes & graceful drain**: `probes.SetupChecks` (ping only), plus three `readyz` checks — `webhook-server` (gated on `StartedChecker()` so the pod only reports Ready once the TLS listener is serving), `cache-sync` (gated on initial informer cache sync; `cachesSynced` reports `NeedLeaderElection() == false` so it runs on every replica), and `shutting-down` (`shutdownGate`). On `SIGTERM`/`SIGINT`, `newDrainingContext` immediately flips `shutting-down` unready so Kubernetes removes the pod from Service endpoints, then waits `--shutdown-delay` (default `3s`) before cancelling the manager context so in-flight admission calls drain cleanly (paired with `terminationGracePeriodSeconds: 30` in manifests/chart)
+- **Version & build metadata**: `version` and `commit` vars injected via `-ldflags` (`Dockerfile`, `Makefile`, `release.yaml`), exposed via `--version` and logged at startup
+- **Namespace decoupling**: `--flux-namespace` selects which namespace's ServiceAccounts count as owning Flux controllers, while `--webhook-namespace` (defaults to `--flux-namespace`) drives `LeaderElectionNamespace` and `WebhookConfigReconciler.WebhookNamespace`; both namespaces are excluded from VWC interception and in-handler checks (`buildEffectiveExcludedNamespaces`) so the webhook can run in a dedicated namespace without self-deadlocking or churning SSA
+- **Informer pre-warm**: `warmInformerCaches` registers the informers the handler reads (`webhook.CachedObjectTypes()`: Namespace as `PartialObjectMetadata`, Kustomization, HelmRelease) using the signal context before `mgr.Start`, so they are covered by the initial cache sync instead of being created lazily by the first request that needs them. A type whose CRD is absent (e.g. no helm-controller) is skipped with a warning, not fatal
 - **Cache diet**: the informers are cluster-wide and grow with the GitOps estate, while the container runs under a small memory limit, so `webhook.CacheOptions()` caches only what the handler reads: every object loses `.metadata.managedFields` (the handler reads managedFields from the admission request, never the cache); Kustomizations/HelmReleases are stripped to `.spec.serviceAccountName`, `.spec.ignore`, `.spec.driftDetection` and `.status.inventory`, plus essential metadata without `annotations` or `managedFields` (`StripOwnerForCache`, non-mutating); Namespaces are watched **metadata-only** (`NamespaceMetadata`, a `PartialObjectMetadata` read — the handler needs only labels and `deletionTimestamp`). The dispatch happens in the `DefaultTransform`, **not** `cache.Options.ByObject`: ByObject keys are REST-mapped when the cache is built, which would make manager construction fail on a cluster where a CRD (HelmRelease) is absent
 - **Events**: a `fluxcd/pkg/runtime/events` recorder (`events.k8s.io/v1` API since runtime v0.114.0, built with `events.WithManager`) wired into the VWC controller, which depends only on the client-go `tools/events.EventRecorder` interface (local Kubernetes Events only — no external notification-controller webhook). The ClusterRole grants `create`/`patch` on `events` in both the core and `events.k8s.io` groups
 
@@ -223,6 +232,7 @@ Leader election is **opt-in** (default off) and driven by the `fluxcd/pkg/runtim
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--version` | `false` | Print build version and commit SHA and exit |
 | `--webhook-port` | `9443` | Webhook server port |
 | `--metrics-bind-addr` | `:8080` | Metrics endpoint address |
 | `--health-probe-bind-addr` | `:8081` | Health probe address |
@@ -230,7 +240,8 @@ Leader election is **opt-in** (default off) and driven by the `fluxcd/pkg/runtim
 | `--audit-only` | `false` | Log denials without blocking |
 | `--log-level` | `info` | Log verbosity level (`trace`, `debug`, `info`, `error`) |
 | `--log-encoding` | `json` | Log encoding format (`json` or `console`) |
-| `--flux-namespace` | `flux-system` | Namespace where Flux is installed (env: `FLUX_NAMESPACE`) |
+| `--flux-namespace` | `flux-system` | Namespace where Flux controllers run (env: `FLUX_NAMESPACE`) |
+| `--webhook-namespace` | *(`--flux-namespace`)* | Namespace where the webhook Service and leader-election Lease live (env: `WEBHOOK_NAMESPACE`) |
 | `--webhook-name` | `flux-drift-webhook.fluxcd.io` | ValidatingWebhookConfiguration name (env: `WEBHOOK_NAME`) |
 | `--vwc-resync-interval` | `5m` | Interval between ValidatingWebhookConfiguration re-applies (env: `VWC_RESYNC_INTERVAL`) |
 | `--discovery-interval` | `5m` | **Deprecated** alias for `--vwc-resync-interval`, kept so existing deployments keep starting (env: `DISCOVERY_INTERVAL`) |
@@ -247,6 +258,7 @@ Leader election is **opt-in** (default off) and driven by the `fluxcd/pkg/runtim
 | `--webhook-service-port` | `443` | Port of the backing Service referenced by the VWC (1–65535; env: `WEBHOOK_SERVICE_PORT`) |
 | `--cert-manager-inject-ca-from` | *(empty)* | Optional `cert-manager.io/inject-ca-from` annotation (`<ns>/<cert>`) applied to the VWC so out-of-band deletes self-heal `caBundle` (env: `CERT_MANAGER_INJECT_CA_FROM`) |
 | `--allow-dry-run` | `false` | Allow server-side dry-run requests (`kubectl diff` / `flux diff`) with warnings instead of denying; dry-run requests never increment denial or ownership-conflict alert counters regardless of this flag (env: `ALLOW_DRY_RUN`) |
+| `--shutdown-delay` | `3s` | Grace period after SIGTERM while `/readyz` reports unready before stopping the manager so endpoints drain (env: `SHUTDOWN_DELAY`) |
 | `--enable-leader-election` | `false` | Enable leader election (only the leader applies the VWC) |
 | `--leader-election-lease-duration` | `35s` | Interval non-leader candidates wait before force-acquiring leadership |
 | `--leader-election-renew-deadline` | `30s` | Duration the leader retries refreshing leadership before giving up |
@@ -338,11 +350,11 @@ For the integration suite, `setup-envtest` provides the envtest assets (`ENVTEST
 | `internal/webhook/bench_test.go` | Hot-path benchmarks: `ComputeFieldDiff` (realistic Deployment + 1000-entry keyed list), `GetConflictingFields`, full `Handle` UPDATE — an accidental quadratic shows up in benchstat instead of production latency |
 | `internal/controller/webhook_config_test.go` | VWC reconciliation (single wildcard rule + match conditions on both entries), safety-critical fields applied on both entries (`failurePolicy: Ignore`, `timeoutSeconds: 3`, `matchPolicy: Equivalent`, system-namespace `namespaceSelector` in manifest order), `ConfigUpdated` event (and no spurious `ConfigRecreated` in steady state), from-scratch recreation (`ConfigRecreated` Warning + fail-open defaults), `excludedNamespaces` (append/dedup/order), `wildcardRules` shape (`*`/`*`/`*` + AllScopes + CUD), `matchConditions` (one condition per excluded group on **both** entries, admission group covered) |
 | `internal/metrics/metrics_test.go` | Metrics registration, counter recording |
-| `cmd/webhook/main_test.go` | `getEnv` (`TestGetEnv`), `getEnvDuration` (`TestGetEnvDuration`), `mergeSystemControllerSAs` (`TestMergeSystemControllerSAs`: defaults union, dedup, startup rejection of inert entries — full SA username form, colonless, empty parts), `resyncIntervalDefault` (`TestResyncIntervalDefault`: `VWC_RESYNC_INTERVAL` wins over the deprecated `DISCOVERY_INTERVAL` alias, both honoured, both validated) helpers, and the readiness gate: `TestCachesSyncedCheck` (red before sync, green after `Start`, clean shutdown) and `TestCachesSyncedNeedLeaderElection` (must stay `false`, else non-leader replicas never become Ready) — the bespoke `setupLogger` helper was removed (logging is now `fluxcd/pkg/runtime/logger`) |
+| `cmd/webhook/main_test.go` | `getEnv`, `getEnvDuration`, `getEnvBool`, `getEnvInt32`, `getEnvAllowEmpty`, `mergeSystemControllerSAs`, `resyncIntervalDefault`, `parseFailurePolicy`, `splitCSV`, `configureWebhookTLS`, `validateOptions`, `buildEffectiveExcludedNamespaces`, `TestCachesSyncedCheck`, `TestCachesSyncedNeedLeaderElection`, and `TestShutdownGateAndDrainingContext` |
 
 ### Integration tests (envtest)
 
-A `//go:build integration` suite lives in `internal/controller/{suite_test.go, webhook_config_integration_test.go}` and runs against a real apiserver provided by envtest (`make test-integration`). It uses Gomega (`NewWithT`) and drives `Reconcile` directly with a cacheless client. It asserts:
+A `//go:build integration` suite lives in `internal/controller/{suite_test.go, webhook_config_integration_test.go, webhook_admission_integration_test.go}` and runs against a real apiserver provided by envtest (`make test-integration`). It uses Gomega (`NewWithT`) and covers both VWC SSA/CEL reconciliation and live TLS `AdmissionReview` end-to-end flows (`TestIntegration_AdmissionWebhook_EndToEnd`). It asserts:
 
 - real SSA `managedFields` (fieldManager `flux-drift-webhook`)
 - the single wildcard rule survives the apiserver round-trip with `Scope: "*"` intact
@@ -376,10 +388,14 @@ Fixtures are suspended Kustomizations — and, for the H tests, a suspended Helm
 | E11 | `allowed_subresource` | The same change through the `scale` subresource is allowed |
 | E12 | `allowed_no_field_conflict` | Adding an annotation key Flux never declared is allowed |
 | E13 | `denied_update_flux_managed_fields` | Changing an annotation key Flux **did** declare is **rejected** |
+| E14 | `denied_managed_fields_tampered` | Spoofing a Flux `fieldManager` on non-Flux UPDATE is **rejected** |
+| E15 | `denied_wrong_flux_controller` | Wrong Flux reconciler flipping ownership labels is **rejected** (and increments conflict counter) |
+| E16 | `denied_update_flux_managed_fields` | Server-side dry-run edit is **rejected** (default `--allow-dry-run=false`) without incrementing denial counter |
 | H1 | `denied_update_flux_managed_fields` | Manual edit of a **helm**-owned field is **rejected** |
 | H2 | `denied_delete_flux_managed` | Manual delete of a **helm**-applied resource is **rejected** |
 | H3 | `denied_create_flux_labels` | CREATE of an id declared in the **HelmRelease** inventory is **rejected** |
 | H4 | `allowed_not_in_owner_inventory` | CREATE of an id absent from the HelmRelease inventory is allowed |
+| H5 | `allowed_drift_ignored_field` | Edit to a field covered by `HelmRelease.spec.driftDetection.ignore` is allowed |
 
 H1–H4 replay E1–E4 with HelmRelease labels and the helm-controller identity/field manager against a **real** HelmRelease CRD — previously the helm paths (hardcoded owner GVK `helm.toolkit.fluxcd.io/v2`, manager-name suffix matching) were only ever validated against fake clients that store any GVK; a wrong hardcoded API version would have disabled the entire helm side silently.
 
@@ -391,7 +407,7 @@ E3, E4 and E8 are only meaningful with Flux installed: on a cluster without the 
 
 ### Fuzzing
 
-Native Go fuzz targets live in `internal/webhook/fuzz_test.go`: `Fuzz_extractMetadata`, `Fuzz_ComputeFieldDiff`, `Fuzz_FluxManagedFields`, and `Fuzz_jsonPointerToPath` (the RFC 6901 parser for `.spec.ignore` paths). The seed corpora run as part of `make test`; the targets are exercised under `make fuzz-smoketest` (each runs for `FUZZ_TIME`, default 20s).
+Eight native Go fuzz targets live in `internal/webhook/fuzz_test.go`: `Fuzz_extractMetadata`, `Fuzz_ComputeFieldDiff`, `Fuzz_FluxManagedFields`, `Fuzz_jsonPointerToPath`, `Fuzz_IgnoreRules`, `Fuzz_GetConflictingFields`, `Fuzz_StripOwnerForCache`, and `Fuzz_Handle`. The seed corpora run as part of `make test`; all targets are discovered and exercised under `make fuzz-smoketest` (each runs for `FUZZ_TIME`, default 20s).
 
 ### Integration tests (`e2e/test-webhook.sh`)
 
@@ -436,34 +452,25 @@ Two third-party manifests are **committed** under `e2e/` so the suite runs offli
 
 ## CI/CD Pipeline
 
-Three GitHub Actions workflows live in `.github/workflows/`.
+Three GitHub Actions workflows live in `.github/workflows/` (all checkout steps use `persist-credentials: false`, and every job declares explicit `timeout-minutes`).
 
-**`ci.yaml`** runs on every pull request and push to `main`:
+**`ci.yaml`** (with PR concurrency cancellation) runs on every pull request and push to `main`:
 
 | Job | Purpose |
 |-----|---------|
-| `lint` | `golangci-lint` with `.golangci.yml` (gosec runs as a configured linter) |
-| `test` | `go vet`, `gofmt` check, unit tests with `-race` and coverage, `govulncheck` (symbol-level CVE scan) |
-| `verify-codegen` | fails if `go mod tidy` / `go generate` leave the tree dirty |
-| `fuzz` | `make fuzz-smoketest` (native Go fuzz targets) |
+| `lint` | `golangci-lint` with `.golangci.yml` (incl. `gosec`, `goheader`, `revive`, `gocyclo <= 25`) |
+| `test` | `go vet`, unit tests with `-race` and coverage, `govulncheck` (symbol-level CVE scan) |
+| `verify-codegen` | fails if `go fmt`/`go vet`/`go mod tidy`/`go generate` leave the tree dirty |
+| `fuzz` | `make fuzz-smoketest` (all 8 native Go fuzz targets) |
 | `integration` | `make test-integration` (envtest against a real apiserver), matrixed over `ENVTEST_K8S_VERSION` 1.30.3 (the declared floor) and 1.37.0 |
-| `manifests` | `kubeconform` validation of `deploy/base` and both overlays |
-| `helm` | `helm lint` plus rendered-template `kubeconform` validation |
-| `e2e` | `make test-e2e` (kind cluster, audit suite then enforce suite — the only automated proof the webhook blocks) |
-| `build` | multi-arch container image build (`linux/amd64,linux/arm64`), no push |
+| `manifests` | checksum-verified `kubeconform` validation of `deploy/base` and both overlays |
+| `helm` | `helm lint -n flux-system` (default, dev, prod) plus `kubeconform` validation of default, dev/prod, BYO-TLS, and dedicated-namespace/egress renders |
+| `e2e` | checksum-verified `kustomize` + `make test-e2e` (kind cluster: audit suite, enforce suite `E1`–`E16`/`H1`–`H5`, plus live `helm upgrade --install` and `helm test`) |
+| `build` | multi-arch container image build (`linux/amd64,linux/arm64`) with GHA BuildKit cache, no push |
 
-**`scan.yaml`** runs weekly (cron) and on demand: Trivy scans the **published** `:latest` image for fixable HIGH/CRITICAL CVEs — the post-release gap nothing else covers — and opens a deduplicated issue on findings.
+**`scan.yaml`** runs weekly (cron) and on demand with two jobs: `image-cve-scan` (Trivy on the published `:latest` image for fixable HIGH/CRITICAL CVEs) and `go-vulncheck` (`govulncheck` on `main`), each opening a deduplicated issue on findings.
 
-**`release.yaml`** runs on `v*` tags: a `test` job (vet, race-enabled unit tests, envtest
-integration suite) gates the `release` job — a tag on an untested commit is never signed or
-published. It then builds and pushes a multi-arch image to
-`ghcr.io/pmialon/flux-drift-webhook` (with SBOM and build provenance), signs it with cosign
-(keyless, GitHub OIDC), generates SLSA provenance, publishes **and cosign-signs** the Helm chart as an OCI artefact to
-`oci://ghcr.io/pmialon/charts`, and creates a GitHub release via GoReleaser (source archive, SBOM,
-checksums, release notes). A guard step refuses to release when `Chart.yaml` (or an overlay image
-pin) does not track the tag, and the Dockerfile base images are digest-pinned so the SLSA
-provenance attests inputs that cannot drift. The old `workflow_dispatch` dry-run trigger was
-removed (it never worked: a branch dispatch produced zero image tags and failed the push).
+**`release.yaml`** runs on `v*` tags: a `test` job (`vet`, race-enabled unit tests, `govulncheck`, `helm lint -n flux-system`, and envtest integration suite) gates the `release` job — a tag on an untested commit is never signed or published. It verifies `Chart.yaml` (`version` AND `appVersion`) and overlay image pins match the tag, builds and pushes a multi-arch image to `ghcr.io/pmialon/flux-drift-webhook` (passing `VERSION`/`COMMIT` build-args, `flavor: latest=auto` so prereleases never overwrite `:latest`, SBOM, and build provenance), signs it with cosign (keyless, GitHub OIDC), generates SLSA Level 3 provenance (`slsa-github-generator` at tag ref `@v2.1.0`), creates a GitHub release via pinned GoReleaser (`v2.20.3`: source archive, SBOM, signed checksums bundle, rendered manifest), and publishes + cosign-signs the Helm chart as an OCI artefact to `oci://ghcr.io/pmialon/charts`.
 
 Jobs are wired to the `make` targets above, so the local `make verify` / `make ci` gate mirrors CI.
 

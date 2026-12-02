@@ -99,6 +99,7 @@
         "periodSeconds": { "type": "integer", "minimum": 1 }
       }
     },
+    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
     "nodeSelector": { "$ref": "#/definitions/freeformObject" },
     "tolerations": { "type": "array", "items": { "$ref": "#/definitions/freeformObject" } },
     "priorityClassName": { "type": "string" },
@@ -142,7 +143,15 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
-        "metricsFrom": { "type": "array", "items": { "$ref": "#/definitions/freeformObject" } }
+        "metricsFrom": { "type": "array", "items": { "$ref": "#/definitions/freeformObject" } },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "rules": { "type": "array", "items": { "$ref": "#/definitions/freeformObject" } }
+          }
+        }
       }
     },
     "podMonitor": {
@@ -247,7 +256,8 @@
         "systemControllerSas": { "type": "string" },
         "enablePprof": { "type": "boolean" },
         "defaultReconcilerSa": { "type": "string" },
-        "allowDryRun": { "type": "boolean" }
+        "allowDryRun": { "type": "boolean" },
+        "shutdownDelay": { "$ref": "#/definitions/duration" }
       }
     },
     "extraArgs": { "type": "array", "items": { "type": "string" } },

@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Package config defines shared constants, default identities, and namespace
+// exclusion rules used by the admission handler and VWC controller.
 package config
 
 import (
@@ -22,27 +24,43 @@ import (
 )
 
 const (
-	WebhookName        = "flux-drift-webhook.fluxcd.io"
-	WebhookPath        = "/validate"
+	// WebhookName is the default ValidatingWebhookConfiguration name.
+	WebhookName = "flux-drift-webhook.fluxcd.io"
+	// WebhookPath is the HTTP path serving AdmissionReview requests.
+	WebhookPath = "/validate"
+	// DefaultWebhookPort is the default TLS port for the admission webhook server.
 	DefaultWebhookPort = 9443
+	// DefaultMetricsPort is the default HTTP port for Prometheus metrics.
 	DefaultMetricsPort = 8080
-	DefaultHealthPort  = 8081
-	DefaultCertDir     = "/certs"
+	// DefaultHealthPort is the default HTTP port for /healthz and /readyz probes.
+	DefaultHealthPort = 8081
+	// DefaultCertDir is the default directory containing TLS cert/key files.
+	DefaultCertDir = "/certs"
 
-	KustomizeLabelName      = "kustomize.toolkit.fluxcd.io/name"
+	// KustomizeLabelName is the Flux label naming the owning Kustomization.
+	KustomizeLabelName = "kustomize.toolkit.fluxcd.io/name"
+	// KustomizeLabelNamespace is the Flux label naming the owning Kustomization's namespace.
 	KustomizeLabelNamespace = "kustomize.toolkit.fluxcd.io/namespace"
-	HelmLabelName           = "helm.toolkit.fluxcd.io/name"
-	HelmLabelNamespace      = "helm.toolkit.fluxcd.io/namespace"
+	// HelmLabelName is the Flux label naming the owning HelmRelease.
+	HelmLabelName = "helm.toolkit.fluxcd.io/name"
+	// HelmLabelNamespace is the Flux label naming the owning HelmRelease's namespace.
+	HelmLabelNamespace = "helm.toolkit.fluxcd.io/namespace"
 
+	// BypassAnnotation is the opt-out annotation that waives drift prevention when
+	// already present on the existing object.
 	BypassAnnotation = "fluxcd.io/drift-prevention-bypass"
-	BypassValue      = "disabled"
+	// BypassValue is the annotation value that activates BypassAnnotation.
+	BypassValue = "disabled"
 
 	// KustomizeReconcileAnnotation set to "disabled" makes kustomize-controller
 	// skip the object entirely; drift prevention on such an object would be
 	// incoherent (Flux neither corrects nor reapplies it).
 	KustomizeReconcileAnnotation = "kustomize.toolkit.fluxcd.io/reconcile"
-	ReconcileDisabledValue       = "disabled"
+	// ReconcileDisabledValue is the value that disables Flux reconciliation on
+	// KustomizeReconcileAnnotation.
+	ReconcileDisabledValue = "disabled"
 
+	// FluxNamespaceDefault is the default namespace hosting Flux controllers.
 	FluxNamespaceDefault = "flux-system"
 
 	// DefaultVWCResyncInterval is how often the ValidatingWebhookConfiguration
@@ -51,8 +69,13 @@ const (
 	// with cert-manager-cainjector).
 	DefaultVWCResyncInterval = 5 * time.Minute
 
-	// Excluded from the webhook rules (CEL matchConditions) and refused by the
-	// handler, so the webhook can never guard its own configuration.
+	// DefaultShutdownDelay is the grace period between marking /readyz unready on
+	// SIGTERM and cancelling the manager context so in-flight requests drain.
+	DefaultShutdownDelay = 3 * time.Second
+
+	// ExcludedGroupAdmission is excluded from the webhook rules (CEL
+	// matchConditions) and refused by the handler, so the webhook can never guard
+	// its own configuration.
 	ExcludedGroupAdmission = "admissionregistration.k8s.io"
 )
 

@@ -32,8 +32,9 @@ AI assistants MUST NOT add `Signed-off-by` or `Co-authored-by` — they disclose
 make verify   # fmt + vet + tidy + generate + lint + build + test + manifests + clean-tree check
 ```
 `make verify` must pass with a clean working tree. GitHub Actions additionally gates on
-`fuzz-smoketest`, `verify-codegen` and the envtest `test-integration` suite (hosted runners have the
-network access to fetch the envtest assets). `make ci` runs the full local gate. See
+`govulncheck`, `fuzz-smoketest`, `verify-codegen`, the envtest `test-integration` matrix (Kubernetes
+1.30 floor and latest minor), `manifests`/`helm` (`kubeconform`), `e2e` (kind audit + enforce +
+live Helm install), and multi-arch `build`. `make ci` runs the full local gate. See
 [`DEVELOPMENT.md`](DEVELOPMENT.md) for the local workflow.
 
 ## Pull request process

@@ -162,8 +162,8 @@ helm install flux-drift-webhook oci://… -n flux-system --set config.auditOnly=
 
 The chart lives in [`charts/flux-drift-webhook/`](charts/flux-drift-webhook) — see its
 [README](charts/flux-drift-webhook/README.md) for the full values reference. It requires cert-manager
-(or a bring-your-own CA) and must run in the Flux namespace (the webhook Service name is pinned to the
-controller's expectation).
+(or a bring-your-own CA). By default it installs in `flux-system`; to deploy in a dedicated namespace,
+explicitly set `config.fluxNamespace` (e.g. `-n flux-drift-webhook-system --set config.fluxNamespace=flux-system`).
 
 ### Verification
 
@@ -186,27 +186,33 @@ curl http://localhost:8080/metrics
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--version` | `false` | Print build version and commit SHA and exit |
 | `--webhook-port` | `9443` | Webhook server port |
-| `--metrics-bind-addr` | `:8080` | Metrics endpoint address (also serves pprof) |
+| `--metrics-bind-addr` | `:8080` | Metrics endpoint address (also serves pprof when `--enable-pprof=true`) |
 | `--health-probe-bind-addr` | `:8081` | Health probe address |
 | `--cert-dir` | `/certs` | TLS certificates directory |
 | `--audit-only` | `false` | Audit-only mode (log without blocking) |
 | `--log-level` | `info` | Log verbosity level (`trace`, `debug`, `info`, `error`) |
 | `--log-encoding` | `json` | Log encoding format (`json`, `console`) |
-| `--flux-namespace` | `flux-system` | FluxCD namespace |
-| `--webhook-name` | `flux-drift-webhook.fluxcd.io` | ValidatingWebhookConfiguration name |
+| `--flux-namespace` | `flux-system` | Namespace hosting Flux controllers (env: `FLUX_NAMESPACE`) |
+| `--webhook-namespace` | *(`--flux-namespace`)* | Namespace hosting the webhook Service and leader-election Lease (env: `WEBHOOK_NAMESPACE`) |
+| `--webhook-name` | `flux-drift-webhook.fluxcd.io` | ValidatingWebhookConfiguration name (env: `WEBHOOK_NAME`) |
 | `--vwc-resync-interval` | `5m` | Interval between ValidatingWebhookConfiguration re-applies (env: `VWC_RESYNC_INTERVAL`) |
-| `--discovery-interval` | `5m` | **Deprecated** alias for `--vwc-resync-interval` |
+| `--discovery-interval` | `5m` | **Deprecated** alias for `--vwc-resync-interval` (env: `DISCOVERY_INTERVAL`) |
+| `--failure-policy` | `Ignore` | VWC `failurePolicy` (`Ignore` or `Fail`; env: `FAILURE_POLICY`) |
+| `--webhook-timeout` | `3` | VWC `timeoutSeconds` (1–30) |
+| `--extra-excluded-namespaces` | *(empty)* | CSV of extra namespaces excluded from interception (env: `EXTRA_EXCLUDED_NAMESPACES`) |
 | `--namespace-label` | *(empty)* | Optional: namespace label key to filter webhook scope |
 | `--namespace-label-value` | *(empty)* | Optional: required namespace label value (needs `--namespace-label`) |
 | `--namespace-fetch-timeout` | `2s` | Timeout for namespace label lookups |
-| `--system-controller-sas` | *(empty)* | Extra control-plane identities (CSV of `namespace:name` SA shorthands or full `system:` usernames) allowed to CREATE Flux-labelled derived resources and DELETE Flux-applied resources; merged with built-in defaults |
+| `--system-controller-sas` | *(empty)* | Extra control-plane identities (CSV of `namespace:name` SA shorthands or full `system:` usernames) allowed to CREATE Flux-labelled derived resources and DELETE Flux-applied resources; merged with built-in defaults (env: `SYSTEM_CONTROLLER_SAS`) |
 | `--enable-pprof` | `false` | Expose `/debug/pprof/*` handlers on the metrics server port (disabled by default; env: `ENABLE_PPROF`) |
 | `--default-reconciler-sa` | `flux-reconciler` | CSV of fallback reconciler SA names accepted in the owning namespace when `.spec.serviceAccountName` is unset or the owner is unreadable; set to `""` to disable fallback (env: `DEFAULT_RECONCILER_SA`) |
 | `--webhook-service-name` | `flux-drift-webhook` | Name of the backing Kubernetes Service referenced in the VWC (env: `WEBHOOK_SERVICE_NAME`) |
 | `--webhook-service-port` | `443` | Port of the backing Kubernetes Service referenced in the VWC (1–65535; env: `WEBHOOK_SERVICE_PORT`) |
 | `--cert-manager-inject-ca-from` | *(empty)* | Optional `cert-manager.io/inject-ca-from` annotation (`<ns>/<cert>`) applied to the VWC so recreated VWCs self-heal `caBundle` (env: `CERT_MANAGER_INJECT_CA_FROM`) |
 | `--allow-dry-run` | `false` | Allow server-side dry-run requests (`kubectl diff` / `flux diff`) with warnings instead of denying (env: `ALLOW_DRY_RUN`) |
+| `--shutdown-delay` | `3s` | Grace period after SIGTERM while `/readyz` reports unready so endpoints drain before stopping the manager (env: `SHUTDOWN_DELAY`) |
 | `--enable-leader-election` | `false` | Enable leader election (the deploy overlays set this `true`) |
 | `--leader-election-lease-duration` | `35s` | Interval non-leader candidates wait before force-acquiring leadership |
 | `--leader-election-renew-deadline` | `30s` | Duration the leader retries refreshing leadership before giving up |
@@ -222,14 +228,20 @@ election is opt-in (only the leader updates the VWC); pprof is disabled by defau
 
 ### Environment Variables
 
-Override defaults via environment variables:
+Override defaults via environment variables (CLI flags take precedence):
 
 - `FLUX_NAMESPACE` — Override Flux namespace
+- `WEBHOOK_NAMESPACE` — Override the webhook Service / leader-election Lease namespace (defaults to `FLUX_NAMESPACE`)
 - `WEBHOOK_NAME` — Override ValidatingWebhookConfiguration name
+- `WEBHOOK_SERVICE_NAME` / `WEBHOOK_SERVICE_PORT` — Override the VWC backing Service name / port
+- `CERT_MANAGER_INJECT_CA_FROM` — Set `cert-manager.io/inject-ca-from` (`<ns>/<cert>`) on the VWC
 - `VWC_RESYNC_INTERVAL` — Override the ValidatingWebhookConfiguration resync interval (`DISCOVERY_INTERVAL` is the deprecated alias)
+- `FAILURE_POLICY` / `EXTRA_EXCLUDED_NAMESPACES` — Override VWC `failurePolicy` and extra excluded namespaces
 - `SYSTEM_CONTROLLER_SAS` — Extra control-plane identities (CSV of `namespace:name` or full `system:` usernames) allowed to CREATE derived resources and DELETE Flux-applied ones
 - `ENABLE_PPROF` — Set to `true` to expose `/debug/pprof/*` on the metrics port (default `false`)
 - `DEFAULT_RECONCILER_SA` — Override or disable (`""`) the multi-tenant fallback reconciler SA list (default `flux-reconciler`)
+- `ALLOW_DRY_RUN` — Set to `true` to allow server-side dry-run requests with warnings (default `false`)
+- `SHUTDOWN_DELAY` — Grace period after SIGTERM while `/readyz` reports unready (default `3s`)
 
 ### Bypass Mechanisms
 
@@ -465,8 +477,10 @@ The webhook exposes metrics on `:8080/metrics`:
 | `flux_drift_webhook_denials_total` | Counter | Total denied requests by operation and kind |
 | `flux_drift_webhook_ownership_conflicts_total` | Counter | Dual/multiple ownership conflicts by kind and the conflicting Flux owners (`previous_owner`/`new_owner`) |
 | `flux_drift_webhook_latency_seconds` | Histogram | Request processing latency |
-| `flux_drift_webhook_config_updates_total` | Counter | ValidatingWebhookConfiguration updates |
-| `flux_drift_webhook_owner_lookup_errors_total` | Counter | Failed reads of the owning Kustomization/HelmRelease (the root cause behind fail-closed CREATE denials and lost `.spec.ignore` waivers) |
+| `flux_drift_webhook_config_updates_total` | Counter | ValidatingWebhookConfiguration updates (`status="success"|"error"`, pre-initialized) |
+| `flux_drift_webhook_config_sync_success` | Gauge | Whether the last VWC reconciliation succeeded (`1`) or failed (`0`) |
+| `flux_drift_webhook_vwc_cabundle_valid` | Gauge | Whether every VWC entry currently carries a non-empty `caBundle` (`1`) or not (`0`) |
+| `flux_drift_webhook_owner_lookup_errors_total` | Counter | Failed reads of the owning Kustomization/HelmRelease (the root cause behind fail-closed CREATE denials and lost drift-ignore waivers) |
 
 ### Example Prometheus Queries
 
@@ -496,26 +510,32 @@ alongside the PodMonitor:
 | Alert | Severity | Fires when |
 |-------|----------|-----------|
 | `FluxDriftWebhookDown` | critical | No healthy scrape target for 15m — pods gone, PodMonitor deleted or scrape blocked. This is the fail-open window. |
+| `FluxDriftWebhookCABundleMissing` | critical | `flux_drift_webhook_vwc_cabundle_valid == 0` for 5m — API server TLS calls fail open under `failurePolicy: Ignore` |
 | `FluxDriftWebhookConfigUpdateFailing` | critical | The ValidatingWebhookConfiguration re-apply has been failing for 10m (protection may be disarmed) |
+| `FluxDriftWebhookOwnerLookupErrors` | warning | Sustained failures reading owning Kustomization/HelmRelease objects (`owner_lookup_errors_total`) |
+| `FluxDriftWebhookHighLatency` | warning | P99 admission latency exceeds 1s for 5m (approaching the 3s VWC fail-open timeout) |
 | `FluxDriftWebhookDenySpike` | warning | Sustained denial rate above 1 req/s for 10m (something is fighting drift prevention) |
 | `FluxDriftWebhookOwnershipConflict` | warning | Two Flux reconcilers are flipping ownership of the same resource |
 
 Both manifests require the Prometheus Operator CRDs (PodMonitor, PrometheusRule). The
 NetworkPolicy shipped in the base and the chart allows ingress to the metrics port so the
-scrape actually works; the chart can restrict the allowed peers via `networkPolicy.metricsFrom`.
+scrape actually works; the chart can restrict the allowed peers via `networkPolicy.metricsFrom`
+and optionally enforce `networkPolicy.egress`.
 
 ### Health Endpoints
 
 - `/healthz` — Liveness probe
-- `/readyz` — Readiness probe. Green only once **both** the TLS listener is serving and the informer caches have completed their initial sync. The cache gate matters: controller-runtime starts the webhook server before the caches, and the cache-backed checks (namespace-terminating cascade, CREATE owner inventory, tenant service-account resolution) are fail-closed — without it the pod would deny legitimate requests during its cold start
+- `/readyz` — Readiness probe. Green only once **both** the TLS listener is serving (`webhook-server`) and the informer caches have completed their initial sync (`cache-sync`), and flips unready immediately on `SIGTERM` (`shutting-down`) for `--shutdown-delay` (default `3s`) so endpoints drain before the TLS listener stops.
 
 ### Resource Sizing
 
 The webhook's informer caches are cluster-wide, so memory grows with the GitOps estate — every
 Namespace, every Kustomization/HelmRelease (whose `.status.inventory` enumerates each object Flux
 manages). To keep that footprint bounded, the cache stores only what the handler reads:
-Kustomizations/HelmReleases are stripped to `.spec.serviceAccountName`, `.spec.ignore` and
-`.status.inventory`; Namespaces are watched metadata-only; `managedFields` never enter the cache.
+Kustomizations/HelmReleases are stripped to `.spec.serviceAccountName`, `.spec.ignore`,
+`.spec.driftDetection` and `.status.inventory` (dropping large annotations like
+`last-applied-configuration`); Namespaces are watched metadata-only; `managedFields` never enter
+the cache.
 
 The shipped defaults (`requests.memory: 64Mi`, `limits.memory: 128Mi`, `GOMEMLIMIT=100MiB`) are
 sized for clusters up to a few thousand namespaces and a few hundred Kustomizations with
@@ -628,18 +648,21 @@ make deploy-dev
 The GitHub Actions CI workflow (`.github/workflows/ci.yaml`) runs the following gates on every pull
 request and push to `main`:
 
-- `lint` — `golangci-lint` (gosec runs as a configured linter)
-- `test` — `go vet`, `gofmt` check, and unit tests with `-race` plus coverage
-- `verify-codegen` — confirms `go mod tidy`/`go generate` leave the tree clean
-- `fuzz` — short run of the native Go fuzz targets
-- `integration` — envtest integration suite
+- `lint` — `golangci-lint` (including `gosec`, `goheader`, `revive`, `gocyclo`)
+- `test` — `go vet`, unit tests with `-race` + coverage, and `govulncheck`
+- `verify-codegen` — confirms `go fmt`/`go vet`/`go mod tidy`/`go generate` leave the tree clean
+- `fuzz` — smoke run of all 8 native Go fuzz targets
+- `integration` — envtest integration suite (matrixed on Kubernetes 1.30.3 and 1.37.0)
 - `manifests` — `kubeconform` validation of the Kustomize overlays
-- `helm` — `helm lint` plus `helm template | kubeconform`
+- `helm` — `helm lint` plus `helm template | kubeconform` (default, dev/prod, BYO-TLS, dedicated namespace)
+- `e2e` — kind cluster end-to-end suite (audit + enforce + live Helm install and `helm test`)
 - `build` — multi-arch container image build (no push)
 
-Releases are cut by `.github/workflows/release.yaml` on `v*` tags: a multi-arch image to
-`ghcr.io/pmialon/flux-drift-webhook` (cosign keyless signature, SBOM, SLSA provenance), the Helm
-chart published as an OCI artefact, and a GitHub release with checksums.
+Weekly post-release scans run via `.github/workflows/scan.yaml` (Trivy on the published `:latest`
+image and `govulncheck` on `main`). Releases are cut by `.github/workflows/release.yaml` on `v*`
+tags: gated by tests + `govulncheck` + `helm lint`, publishing a cosign-signed multi-arch image to
+`ghcr.io/pmialon/flux-drift-webhook` (with SBOM and SLSA Build Level 3 provenance), a cosign-signed
+OCI Helm chart, and a GitHub release with signed checksums (see [`SECURITY.md`](SECURITY.md)).
 
 ## Troubleshooting
 
@@ -725,22 +748,23 @@ See [CHANGELOG.md](CHANGELOG.md) — breaking changes and upgrade notes are call
 
 ## Roadmap
 
-### Shipped (v0.2.0)
+### Shipped (v0.2.0 – v0.4.x)
 
-- [x] Core drift prevention logic
-- [x] Field-level protection using SSA `managedFields`, hierarchy-aware
+- [x] Core drift prevention logic (Kustomization + HelmRelease, SSA & classic Helm 3 updates)
+- [x] Field-level protection using SSA `managedFields`, hierarchy-aware, `int64`-exact
 - [x] Whole-API coverage via a wildcard rule + CEL `matchConditions`
 - [x] CREATE protection driven by the owner `.status.inventory` (squat veto)
 - [x] Multi-tenant identity resolution via the owner's `.spec.serviceAccountName`
-- [x] Waiver for fields the owning Kustomization excludes (`.spec.ignore`)
-- [x] `managedFields` tampering and two-step bypass guards
-- [x] Control-plane allowlist for derived-resource CREATE and lifecycle DELETE
-      (`--system-controller-sas`)
+- [x] Waiver for fields excluded via `Kustomization.spec.ignore` and `HelmRelease.spec.driftDetection.ignore`
+- [x] `managedFields` tampering, spoofed Flux `fieldManager`, and two-step bypass guards
+- [x] Server-side dry-run awareness (`--allow-dry-run`, zero false alert counters)
+- [x] Control-plane allowlist for derived-resource CREATE and lifecycle DELETE (`--system-controller-sas`)
 - [x] Namespace-teardown cascade handling
-- [x] Readiness gated on informer cache sync
-- [x] Prometheus metrics, including ownership-conflict detection
-- [x] Audit mode
-- [x] Bypass annotation and `reconcile: disabled`
+- [x] Readiness gated on TLS listener, informer cache sync, and graceful `SIGTERM` drain (`--shutdown-delay`)
+- [x] Dedicated-namespace webhook deployment (`--webhook-namespace`)
+- [x] Prometheus metrics & 7 shipped `PrometheusRule` alerts, including CA-bundle and ownership-conflict detection
+- [x] Audit mode, bypass annotation, and `reconcile: disabled`
+- [x] Signed multi-arch images, SLSA Level 3 provenance, signed OCI Helm chart, and weekly CVE scans
 
 ### Future Improvements
 
@@ -750,12 +774,13 @@ Planned enhancements:
   `--system-controller-sas` allowlist covers CREATE of derived resources and
   lifecycle DELETE only. A controller that mutates a Flux-owned field *without*
   using Server-Side Apply is still denied, because there is no `managedFields`
-  entry to attribute the change to. Today the answer is `.spec.ignore` on the
-  owning Kustomization, or the bypass annotation.
-- **Per-resource field exclusion** — `.spec.ignore` already excludes fields, but
-  only from the owning **Kustomization**, and only for Kustomization-owned
-  objects. An annotation on the resource itself would cover HelmRelease-owned
-  objects, which have no equivalent today.
+  entry to attribute the change to. Today the answer is `.spec.ignore` /
+  `HelmRelease.spec.driftDetection.ignore` on the owning Flux resource, or the
+  bypass annotation.
+- **Per-resource field exclusion** — `.spec.ignore` and
+  `HelmRelease.spec.driftDetection.ignore` already exclude fields at the owner
+  level; an annotation on an individual resource would allow fine-grained
+  exceptions without editing the owning Kustomization or HelmRelease.
 - **Ignore pointers inside keyed lists** — the value diff is schema-blind and
   collapses a keyed-list edit to the list path, so an ignore pointer such as
   `/spec/template/spec/containers/0/image` does not waive. Making the diff

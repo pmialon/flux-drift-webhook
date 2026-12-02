@@ -87,6 +87,10 @@ readinessProbe:
   initialDelaySeconds: 5
   periodSeconds: 10
 
+# -- Seconds Kubernetes waits after SIGTERM before SIGKILL. Keep comfortably
+# above config.shutdownDelay (default 3s) so in-flight admission calls drain.
+terminationGracePeriodSeconds: 30
+
 nodeSelector: {}
 tolerations: []
 # -- PriorityClass for the webhook pods. Admission sits on the write path of
@@ -159,6 +163,13 @@ networkPolicy:
   # namespace). Empty = unrestricted, matching deploy/base. Both the webhook
   # port (API server) and health-probe port (kubelet) stay open regardless.
   metricsFrom: []
+  # -- Optional Egress policy. Disabled by default (ingress-only matches
+  # deploy/base). When enabled, populate rules to allow traffic to the
+  # Kubernetes API server (and DNS if needed) — an empty rules list denies all
+  # egress because API server CIDRs/ports are cluster-specific.
+  egress:
+    enabled: false
+    rules: []
 
 podMonitor:
   enabled: true
@@ -214,10 +225,13 @@ config:
     retryPeriod: ""     # e.g. "5s"
   kubeApiQps: ""        # e.g. "50"
   kubeApiBurst: ""      # e.g. "300"
-  # fluxNamespace: where the webhook runs (controller leader-election lease +
-  # webhook Service lookup). Empty defaults to the release namespace; the
-  # --flux-namespace flag is emitted only when that is not "flux-system" (the
-  # binary default), so a flux-system install stays identical to deploy/base.
+  # fluxNamespace: namespace where Flux controllers run (used to recognise
+  # owning Flux reconciler ServiceAccounts). Empty defaults to "flux-system".
+  # To install the webhook in a dedicated namespace (e.g.
+  # -n flux-drift-webhook-system), explicitly set config.fluxNamespace to the
+  # Flux namespace (e.g. "flux-system") — the chart then emits
+  # --webhook-namespace=<release namespace> for the Service and leader-election
+  # Lease while trusting Flux controllers in config.fluxNamespace.
   fluxNamespace: ""
   webhookName: ""       # VWC name; empty => "flux-drift-webhook.fluxcd.io"
   vwcResyncInterval: "" # e.g. "5m"; how often the VWC is re-applied
@@ -236,6 +250,9 @@ config:
   # Allow server-side dry-run requests (kubectl diff / flux diff) with warnings
   # instead of denying. Default false preserves fail-closed enforce behaviour.
   allowDryRun: false
+  # Grace period after SIGTERM during which /readyz reports unready before
+  # stopping the manager (e.g. "3s"; empty => binary default 3s).
+  shutdownDelay: ""
 
 # Escape hatches.
 extraArgs: []

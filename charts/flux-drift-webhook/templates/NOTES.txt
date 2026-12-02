@@ -28,4 +28,6 @@ with a static caBundle in the ValidatingWebhookConfiguration.
 {{- end }}
 
 NOTE: this Helm chart is an alternative to the Kustomize manifests under deploy/.
-Install it into the Flux namespace (recommended release name "flux-drift-webhook" in "flux-system").
+By default install it into the Flux namespace (recommended release name "flux-drift-webhook"
+in "flux-system"), or deploy into a dedicated namespace by explicitly setting
+config.fluxNamespace (e.g. --set config.fluxNamespace=flux-system).

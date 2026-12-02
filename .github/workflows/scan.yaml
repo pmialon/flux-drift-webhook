@@ -15,6 +15,7 @@ permissions:
 jobs:
   image-cve-scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       issues: write
@@ -39,4 +40,36 @@ jobs:
             gh issue create -R "${{ github.repository }}" \
               --title "${TITLE}" \
               --body "The weekly Trivy scan of \`ghcr.io/${{ github.repository_owner }}/flux-drift-webhook:latest\` found fixable HIGH/CRITICAL vulnerabilities. See the run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} — cut a release from an updated dependency set (Dependabot bumps the digest-pinned bases) to clear it."
+          fi
+
+  go-vulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run govulncheck (symbol-level Go CVE scan)
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+      - name: Open an issue on findings (deduplicated)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "CVE scan: govulncheck findings in Go dependencies"
+        run: |
+          existing=$(gh issue list -R "${{ github.repository }}" --state open \
+            --search "in:title \"${TITLE}\"" --json number --jq 'length')
+          if [ "${existing}" = "0" ]; then
+            gh issue create -R "${{ github.repository }}" \
+              --title "${TITLE}" \
+              --body "The weekly \`govulncheck\` scan of \`main\` detected reachable Go vulnerabilities. See the run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} — update the affected Go module(s) and cut a release."
           fi

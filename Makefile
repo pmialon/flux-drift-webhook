@@ -1,6 +1,8 @@
 .PHONY: build test test-race test-unit test-integration test-e2e e2e-vendor test-webhook test-enforce fuzz-smoketest lint fmt vet tidy coverage docker-build docker-push deploy-dev deploy-prod undeploy generate verify verify-structure verify-build verify-manifests verify-docker verify-dirty clean envtest ci
 
 IMG ?= flux-drift-webhook:latest
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
 # Per-target duration for the native Go fuzz smoke test.
 FUZZ_TIME ?= 20s
@@ -32,7 +34,7 @@ ENVTEST_K8S_VERSION ?= 1.37.0
 
 ## Build
 build:
-	go build -o bin/webhook ./cmd/webhook
+	go build -trimpath -ldflags="-w -s -X main.version=$(VERSION) -X main.commit=$(COMMIT)" -o bin/webhook ./cmd/webhook
 
 ## Test
 test:
@@ -184,10 +186,12 @@ verify-manifests:
 
 verify-docker:
 	@echo "Verifying Docker build..."
-	docker build -t $(IMG)-test .
+	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t $(IMG)-test .
 	@out="$$(docker run --rm $(IMG)-test --help 2>&1)"; \
+	ver="$$(docker run --rm $(IMG)-test --version 2>&1)"; \
 	docker rmi $(IMG)-test > /dev/null 2>&1 || true; \
-	echo "$$out" | grep -q -- '--webhook-port' || (echo "ERROR: --help output missing --webhook-port" && exit 1)
+	echo "$$out" | grep -q -- '--webhook-port' || (echo "ERROR: --help output missing --webhook-port" && exit 1); \
+	echo "$$ver" | grep -q 'flux-drift-webhook' || (echo "ERROR: --version output unexpected: $$ver" && exit 1)
 	@echo "Docker build OK"
 
 verify-dirty:

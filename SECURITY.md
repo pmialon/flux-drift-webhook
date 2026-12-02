@@ -19,13 +19,52 @@ This project is pre-1.0; only the latest released version receives security fixe
 
 ## Verifying release artefacts
 
-Container images are published to `ghcr.io/pmialon/flux-drift-webhook` and signed with
-[cosign](https://github.com/sigstore/cosign) using keyless (GitHub OIDC) signatures. Verify a
-release image with:
+All release artefacts are built on GitHub-hosted runners from tagged commits and signed with
+[cosign](https://github.com/sigstore/cosign) using keyless GitHub OIDC identities scoped strictly to
+release tags (`@refs/tags/v.*$`).
+
+### Container image (cosign)
 
 ```sh
 cosign verify \
-  --certificate-identity-regexp "^https://github.com/pmialon/flux-drift-webhook/.github/workflows/release.yaml@.*" \
+  --certificate-identity-regexp "^https://github.com/pmialon/flux-drift-webhook/.github/workflows/release.yaml@refs/tags/v.*$" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  ghcr.io/pmialon/flux-drift-webhook:<tag>
+  ghcr.io/pmialon/flux-drift-webhook:<version>
+```
+
+### SLSA Build Level 3 provenance
+
+Verify the container image's SLSA provenance attestation with
+[`slsa-verifier`](https://github.com/slsa-framework/slsa-verifier):
+
+```sh
+DIGEST=$(crane digest ghcr.io/pmialon/flux-drift-webhook:<version>)
+slsa-verifier verify-image \
+  "ghcr.io/pmialon/flux-drift-webhook@${DIGEST}" \
+  --source-uri github.com/pmialon/flux-drift-webhook \
+  --source-tag "v<version>"
+```
+
+### OCI Helm chart (cosign)
+
+```sh
+cosign verify \
+  --certificate-identity-regexp "^https://github.com/pmialon/flux-drift-webhook/.github/workflows/release.yaml@refs/tags/v.*$" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  ghcr.io/pmialon/charts/flux-drift-webhook:<version>
+```
+
+### Release checksums bundle (cosign)
+
+Download `flux-drift-webhook_<version>_checksums.txt`, its `.bundle` file, and the artefact(s) from
+the GitHub release, then verify the signature before checking SHA-256 sums:
+
+```sh
+cosign verify-blob \
+  --bundle "flux-drift-webhook_<version>_checksums.txt.bundle" \
+  --certificate-identity-regexp "^https://github.com/pmialon/flux-drift-webhook/.github/workflows/release.yaml@refs/tags/v.*$" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  "flux-drift-webhook_<version>_checksums.txt"
+
+sha256sum --ignore-missing -c "flux-drift-webhook_<version>_checksums.txt"
 ```
