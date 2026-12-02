@@ -9,6 +9,55 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 Nothing yet.
 
+## [0.4.2] - 2026-12-02
+
+HelmRelease drift-ignore support, dry-run handling, hot-path accuracy and
+performance improvements, Helm chart validation guards, and test/e2e suite
+hardening.
+
+### Added
+
+- Support for `HelmRelease.spec.driftDetection.ignore` rules alongside
+  `Kustomization.spec.ignore` (retaining `.spec.driftDetection` in
+  `StripOwnerForCache`).
+- Support for `helm-controller` `Operation: Update` `managedFields` entries
+  so classic Helm 3 client-side upgrades are protected in addition to SSA.
+- Dry-run awareness (`req.DryRun`): dry-run requests log `"dryRun": true`,
+  never increment `denials_total` or `ownership_conflicts_total`, and can
+  optionally be allowed with warnings via `--allow-dry-run` (`ALLOW_DRY_RUN`
+  / Helm `config.allowDryRun`, default `false`).
+- Real admission envtest integration suite
+  (`TestIntegration_AdmissionWebhook_EndToEnd`) exercising live TLS
+  `AdmissionReview`s, Flux CRDs, `StripOwnerForCache`, and CEL
+  `matchConditions`.
+- Four new native Go fuzz targets (`Fuzz_IgnoreRules`,
+  `Fuzz_GetConflictingFields`, `Fuzz_StripOwnerForCache`, `Fuzz_Handle`) and
+  expanded enforce-mode E2E tests (`E14`–`E16`, `H5`) plus live Helm chart
+  install and `helm test` verification in `e2e/run-e2e.sh`.
+- Optional `podDisruptionBudget.maxUnavailable` support in the Helm chart.
+
+### Fixed
+
+- `ComputeFieldDiff` now fails closed when subtrees differ at `maxDiffDepth`,
+  avoids allocating paths for unchanged leaf fields, guards scalar equality
+  against uncomparable types, and preserves exact `int64 > 2^53` values via
+  `sigs.k8s.io/json.UnmarshalCaseSensitivePreserveInts`.
+- `parseOwnerIgnoreRules` and selector evaluation now fail closed on mistyped
+  fields instead of degrading to match-all waivers, and cache compiled
+  anchored regexes in a bounded `sync.Map`.
+- `StripOwnerForCache` constructs a clean metadata map (dropping large
+  annotations such as `last-applied-configuration` and `managedFields`)
+  without mutating the caller's map in place.
+- Hardened Helm `values.schema.json` and templates (`ClusterIssuer`, `Ed25519`
+  key size omission, RSA key size floor `>= 2048`, PDB drain-deadlock guard,
+  `namespaceLabelValue` / HPA / ServiceAccount render guards, optional
+  `podMonitor.interval`).
+- Fixed `Makefile` (`clean` permissions on envtest bins, offline
+  `verify-manifests` with `kubeconform` + `helm lint`, strict `verify-docker`,
+  staged-aware `verify-dirty`, `-race` on `test-integration`), `metrics_test`
+  `-count=2` compatibility, `handler_test` error-reason assertions, and E2E
+  ephemeral port-forwarding and failure diagnostics.
+
 ## [0.4.1] - 2026-12-02
 
 VWC lifecycle, alerting, and Helm networking/service fixes.
@@ -258,7 +307,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.2...v0.3.3
