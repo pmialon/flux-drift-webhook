@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"testing"
 	"time"
 
@@ -258,5 +259,58 @@ func TestSplitCSV(t *testing.T) {
 				t.Errorf("splitCSV(%q)[%d] = %q, want %q", tt.in, i, got[i], tt.want[i])
 			}
 		}
+	}
+}
+
+func TestGetEnvBool(t *testing.T) {
+	tests := []struct {
+		name         string
+		envValue     string
+		defaultValue bool
+		want         bool
+		wantErr      bool
+	}{
+		{"empty uses default false", "", false, false, false},
+		{"empty uses default true", "", true, true, false},
+		{"true parses", "true", false, true, false},
+		{"false parses", "false", true, false, false},
+		{"invalid errors", "not-a-bool", false, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TEST_BOOL_VAR", tt.envValue)
+			got, err := getEnvBool("TEST_BOOL_VAR", tt.defaultValue)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("getEnvBool() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("getEnvBool() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetEnvAllowEmpty(t *testing.T) {
+	if got := getEnvAllowEmpty("TEST_ALLOW_EMPTY_UNSET_XYZ", "fallback"); got != "fallback" {
+		t.Errorf("unset env = %q, want fallback", got)
+	}
+	t.Setenv("TEST_ALLOW_EMPTY_SET", "")
+	if got := getEnvAllowEmpty("TEST_ALLOW_EMPTY_SET", "fallback"); got != "" {
+		t.Errorf("explicit empty env = %q, want empty string", got)
+	}
+	t.Setenv("TEST_ALLOW_EMPTY_VAL", "custom")
+	if got := getEnvAllowEmpty("TEST_ALLOW_EMPTY_VAL", "fallback"); got != "custom" {
+		t.Errorf("non-empty env = %q, want custom", got)
+	}
+}
+
+func TestConfigureWebhookTLS(t *testing.T) {
+	cfg := &tls.Config{}
+	configureWebhookTLS(cfg)
+	if cfg.MinVersion != tls.VersionTLS12 {
+		t.Errorf("MinVersion = %x, want TLS 1.2 (%x)", cfg.MinVersion, tls.VersionTLS12)
+	}
+	if len(cfg.CipherSuites) == 0 {
+		t.Error("expected explicit AEAD cipher suites")
 	}
 }

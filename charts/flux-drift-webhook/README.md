@@ -73,7 +73,7 @@ flux create helmrelease flux-drift-webhook \
   --source=HelmRepository/flux-drift-webhook \
   --release-name=flux-drift-webhook \
   --chart=flux-drift-webhook \
-  --chart-version=">=0.3.0 <0.4.0" \
+  --chart-version=">=0.4.0 <0.5.0" \
   --values=flux-drift-webhook-values.yaml
 ```
 

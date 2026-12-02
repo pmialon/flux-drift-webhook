@@ -37,9 +37,11 @@ type FluxManagementInfo struct {
 }
 
 // GetFluxManagementInfo returns Flux ownership info for the given labels.
-// Kustomisation takes precedence when both label sets are present.
+// Kustomisation takes precedence when both label sets are present. Empty label
+// values are ignored so a blank Kustomization label cannot mask a HelmRelease
+// owner.
 func GetFluxManagementInfo(labels map[string]string) FluxManagementInfo {
-	if name, ok := labels[config.KustomizeLabelName]; ok {
+	if name := labels[config.KustomizeLabelName]; name != "" {
 		return FluxManagementInfo{
 			IsManaged:      true,
 			ManagedBy:      ManagedByKustomization,
@@ -48,7 +50,7 @@ func GetFluxManagementInfo(labels map[string]string) FluxManagementInfo {
 		}
 	}
 
-	if name, ok := labels[config.HelmLabelName]; ok {
+	if name := labels[config.HelmLabelName]; name != "" {
 		return FluxManagementInfo{
 			IsManaged:      true,
 			ManagedBy:      ManagedByHelmRelease,
@@ -58,6 +60,32 @@ func GetFluxManagementInfo(labels map[string]string) FluxManagementInfo {
 	}
 
 	return FluxManagementInfo{IsManaged: false}
+}
+
+// GetAllFluxManagementInfos returns all Flux ownership entries present in
+// labels, ordered with Kustomization first and HelmRelease second. This allows
+// dual-labelled objects (for example a resource carrying both Kustomization
+// and HelmRelease labels) to authenticate either owning reconciler without
+// granting cross-controller access to single-labelled resources.
+func GetAllFluxManagementInfos(labels map[string]string) []FluxManagementInfo {
+	var infos []FluxManagementInfo
+	if name := labels[config.KustomizeLabelName]; name != "" {
+		infos = append(infos, FluxManagementInfo{
+			IsManaged:      true,
+			ManagedBy:      ManagedByKustomization,
+			ControllerName: name,
+			ControllerNS:   labels[config.KustomizeLabelNamespace],
+		})
+	}
+	if name := labels[config.HelmLabelName]; name != "" {
+		infos = append(infos, FluxManagementInfo{
+			IsManaged:      true,
+			ManagedBy:      ManagedByHelmRelease,
+			ControllerName: name,
+			ControllerNS:   labels[config.HelmLabelNamespace],
+		})
+	}
+	return infos
 }
 
 // HasBypassAnnotation reports whether the bypass annotation is set to the

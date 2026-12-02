@@ -221,6 +221,13 @@ config:
   namespaceLabelValue: ""
   namespaceFetchTimeout: ""
   systemControllerSas: ""
+  # Expose /debug/pprof/* handlers on the metrics port (disabled by default).
+  enablePprof: false
+  # Fallback reconciler service account names (CSV) accepted in the owning
+  # Kustomization/HelmRelease namespace when .spec.serviceAccountName is unset
+  # or the owner is unreadable. Set to "" to disable fallback in strict
+  # multi-tenant clusters.
+  defaultReconcilerSa: "flux-reconciler"
 
 # Escape hatches.
 extraArgs: []

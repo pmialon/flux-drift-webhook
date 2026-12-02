@@ -459,3 +459,81 @@ func TestWaiveIgnoredConflicts(t *testing.T) {
 		}
 	})
 }
+
+func TestHasFluxApplyManager(t *testing.T) {
+	if HasFluxApplyManager(nil) {
+		t.Error("expected false for nil managedFields")
+	}
+	if HasFluxApplyManager([]metav1.ManagedFieldsEntry{
+		{Manager: "kustomize-controller", Operation: metav1.ManagedFieldsOperationUpdate},
+		{Manager: "kubectl", Operation: metav1.ManagedFieldsOperationApply},
+	}) {
+		t.Error("expected false when no Flux Apply entry exists")
+	}
+	if !HasFluxApplyManager([]metav1.ManagedFieldsEntry{
+		{Manager: "kustomize-controller", Operation: metav1.ManagedFieldsOperationApply},
+	}) {
+		t.Error("expected true for kustomize-controller Apply entry")
+	}
+}
+
+func TestCheckFluxManagedFieldsTampering(t *testing.T) {
+	oldMF := []metav1.ManagedFieldsEntry{{
+		Manager:   "kustomize-controller",
+		Operation: metav1.ManagedFieldsOperationApply,
+		FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+	}}
+
+	t.Run("unchanged or reduced flux entry allowed by tamper check", func(t *testing.T) {
+		newMF := []metav1.ManagedFieldsEntry{{
+			Manager:   "kustomize-controller",
+			Operation: metav1.ManagedFieldsOperationApply,
+			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+		}}
+		added, spoofed, err := CheckFluxManagedFieldsTampering(oldMF, newMF)
+		if err != nil || spoofed != "" || !added.Empty() {
+			t.Fatalf("got (%v, %q, %v), want empty/no-error", added, spoofed, err)
+		}
+	})
+
+	t.Run("new spoofed flux manager detected", func(t *testing.T) {
+		newMF := []metav1.ManagedFieldsEntry{{
+			Manager:   "helm-controller",
+			Operation: metav1.ManagedFieldsOperationApply,
+			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+		}}
+		_, spoofed, err := CheckFluxManagedFieldsTampering(oldMF, newMF)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if spoofed != "helm-controller" {
+			t.Errorf("spoofed = %q, want helm-controller", spoofed)
+		}
+	})
+
+	t.Run("expanded fields on existing flux manager detected", func(t *testing.T) {
+		newMF := []metav1.ManagedFieldsEntry{{
+			Manager:   "kustomize-controller",
+			Operation: metav1.ManagedFieldsOperationApply,
+			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{},"f:paused":{}}}`),
+		}}
+		added, spoofed, err := CheckFluxManagedFieldsTampering(oldMF, newMF)
+		if err != nil || spoofed != "" {
+			t.Fatalf("unexpected (%q, %v)", spoofed, err)
+		}
+		if added.Empty() {
+			t.Error("expected added fields to be non-empty")
+		}
+	})
+
+	t.Run("malformed fieldsV1 returns error", func(t *testing.T) {
+		badMF := []metav1.ManagedFieldsEntry{{
+			Manager:   "kustomize-controller",
+			Operation: metav1.ManagedFieldsOperationApply,
+			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":"not-a-map"}`),
+		}}
+		if _, _, err := CheckFluxManagedFieldsTampering(oldMF, badMF); err == nil {
+			t.Error("expected error on malformed FieldsV1")
+		}
+	})
+}

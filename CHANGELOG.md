@@ -9,6 +9,61 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 Nothing yet.
 
+## [0.4.0] - 2026-12-02
+
+Security and admission-engine hardening release.
+
+### Breaking / upgrade notes
+
+- `/debug/pprof/*` endpoints are now **disabled by default** on the metrics
+  port (`:8080`). Pass `--enable-pprof=true` (env `ENABLE_PPROF=true` or
+  Helm `config.enablePprof: true`) only when profiling is actively needed.
+- Core Flux controller bypass in the Flux namespace is now restricted to the
+  controller matching the resource owner (`kustomize-controller` for
+  Kustomization-managed objects, `helm-controller` for HelmRelease-managed
+  objects). Non-reconciling Flux controllers (`source-controller`,
+  `notification-controller`, `image-reflector-controller`,
+  `image-automation-controller`) no longer bypass drift prevention.
+
+### Added
+
+- `--enable-pprof` (`ENABLE_PPROF`, default `false`) and Helm
+  `config.enablePprof` to opt in to `/debug/pprof/*` handlers.
+- `--default-reconciler-sa` (`DEFAULT_RECONCILER_SA`, default
+  `flux-reconciler`) and Helm `config.defaultReconcilerSa` so strict
+  multi-tenant clusters can customize or disable (`""`) the fallback
+  reconciler service account allow-list.
+- `IsOwningFluxController`, `GetAllFluxManagementInfos`,
+  `HasFluxApplyManager`, and `CheckFluxManagedFieldsTampering` guards.
+- Explicit TLS 1.2+ minimum version and modern AEAD ECDHE cipher suites on
+  the webhook server listener.
+- Prometheus label sanitization for `operation` and `kind` to bound metric
+  cardinality on malformed admission requests.
+- `kube-system:namespace-controller` in the default system-controller
+  allow-list to prevent informer-lag false denials during namespace teardown.
+
+### Fixed
+
+- Pre-request (`oldObject`) Flux labels are now evaluated first on `UPDATE`,
+  and non-Flux ownership label modifications are denied before `.spec.ignore`
+  evaluation; root `""` ignore pointers can no longer waive wiping
+  `managedFields` on untouched fields.
+- Non-Flux `CREATE` and `UPDATE` requests spoofing or expanding a Flux SSA
+  `fieldManager` (`kustomize-controller*` / `helm-controller*`) are denied
+  with `denied_managed_fields_tampered`.
+- Cluster-scoped `Namespace` `CREATE` requests now compute the correct
+  `_<name>__Namespace` inventory ID and evaluate `--namespace-label` directly
+  from the request payload instead of querying the cache for a not-yet-created
+  namespace.
+- Initial Flux adoption of unlabelled resources is allowed without recording
+  a spurious ownership conflict, and deliberate cross-controller hand-offs
+  carrying `fluxcd.io/drift-prevention-bypass: disabled` or
+  `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the old object are
+  honoured.
+- Defensive slice cloning in `internal/config` getters prevents mutation of
+  shared package slices; empty Flux label values no longer mask secondary
+  ownership labels.
+
 ## [0.3.3] - 2026-12-02
 
 Maintenance release: dependency and toolchain refresh clearing the Go stdlib
@@ -165,7 +220,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.0...v0.3.1

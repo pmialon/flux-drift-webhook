@@ -216,7 +216,9 @@
         "namespaceLabel": { "type": "string" },
         "namespaceLabelValue": { "type": "string" },
         "namespaceFetchTimeout": { "$ref": "#/definitions/duration" },
-        "systemControllerSas": { "type": "string" }
+        "systemControllerSas": { "type": "string" },
+        "enablePprof": { "type": "boolean" },
+        "defaultReconcilerSa": { "type": "string" }
       }
     },
     "extraArgs": { "type": "array", "items": { "type": "string" } },

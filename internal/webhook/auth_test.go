@@ -256,6 +256,12 @@ func TestIsSystemController(t *testing.T) {
 			groups:   []string{"system:serviceaccounts", "system:serviceaccounts:system", "system:authenticated"},
 			want:     false,
 		},
+		{
+			name:     "namespace controller is recognised by default",
+			username: "system:serviceaccount:kube-system:namespace-controller",
+			groups:   kubeSystemGroups,
+			want:     true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -266,6 +272,35 @@ func TestIsSystemController(t *testing.T) {
 			}
 			if got := IsSystemController(userInfo, nsNames); got != tt.want {
 				t.Errorf("IsSystemController() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsOwningFluxController(t *testing.T) {
+	saGroups := []string{"system:serviceaccounts", "system:serviceaccounts:flux-system", "system:authenticated"}
+
+	tests := []struct {
+		name      string
+		username  string
+		managedBy string
+		want      bool
+	}{
+		{"kustomize-controller owns kustomization", "system:serviceaccount:flux-system:kustomize-controller", ManagedByKustomization, true},
+		{"helm-controller owns helmrelease", "system:serviceaccount:flux-system:helm-controller", ManagedByHelmRelease, true},
+		{"helm-controller does not own kustomization", "system:serviceaccount:flux-system:helm-controller", ManagedByKustomization, false},
+		{"kustomize-controller does not own helmrelease", "system:serviceaccount:flux-system:kustomize-controller", ManagedByHelmRelease, false},
+		{"source-controller cannot bypass kustomization", "system:serviceaccount:flux-system:source-controller", ManagedByKustomization, false},
+		{"notification-controller cannot bypass helmrelease", "system:serviceaccount:flux-system:notification-controller", ManagedByHelmRelease, false},
+		{"wrong namespace rejected", "system:serviceaccount:other:kustomize-controller", ManagedByKustomization, false},
+		{"unknown managedBy rejected", "system:serviceaccount:flux-system:kustomize-controller", "unknown", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u := authenticationv1.UserInfo{Username: tt.username, Groups: saGroups}
+			if got := IsOwningFluxController(u, "flux-system", tt.managedBy); got != tt.want {
+				t.Errorf("IsOwningFluxController(%q, %q) = %v, want %v", tt.username, tt.managedBy, got, tt.want)
 			}
 		})
 	}

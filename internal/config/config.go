@@ -16,7 +16,10 @@ limitations under the License.
 
 package config
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const (
 	WebhookName        = "flux-drift-webhook.fluxcd.io"
@@ -89,6 +92,7 @@ var fluxReconcilerServiceAccounts = []string{
 // Consulted by IsSystemController on both CREATE and DELETE.
 var defaultSystemControllerServiceAccounts = []string{
 	"kube-system:generic-garbage-collector",
+	"kube-system:namespace-controller",
 	"kube-system:endpoint-controller",
 	"kube-system:endpointslice-controller",
 	"kube-system:endpointslicemirroring-controller",
@@ -114,19 +118,22 @@ var excludedGroups = []string{
 	ExcludedGroupAdmission,
 }
 
-// FluxServiceAccounts returns the names of the Flux controller service accounts.
-func FluxServiceAccounts() []string { return fluxServiceAccounts }
+// FluxServiceAccounts returns a copy of the Flux controller service account names.
+func FluxServiceAccounts() []string { return slices.Clone(fluxServiceAccounts) }
 
-// FluxReconcilerServiceAccounts returns the impersonation service accounts used
-// by Flux in multi-tenant mode.
-func FluxReconcilerServiceAccounts() []string { return fluxReconcilerServiceAccounts }
+// FluxReconcilerServiceAccounts returns a copy of the impersonation service
+// accounts used by Flux in multi-tenant mode.
+func FluxReconcilerServiceAccounts() []string { return slices.Clone(fluxReconcilerServiceAccounts) }
 
-// ExcludedNamespaces returns the namespaces excluded from drift prevention.
-func ExcludedNamespaces() []string { return excludedNamespaces }
+// ExcludedNamespaces returns a copy of the namespaces excluded from drift prevention.
+func ExcludedNamespaces() []string { return slices.Clone(excludedNamespaces) }
 
-// ExcludedGroups returns the API groups excluded from the webhook rules.
-func ExcludedGroups() []string { return excludedGroups }
+// ExcludedGroups returns a copy of the API groups excluded from the webhook rules.
+func ExcludedGroups() []string { return slices.Clone(excludedGroups) }
 
-// DefaultSystemControllerServiceAccounts returns the built-in control-plane
-// service accounts allowed to create Flux-labelled derived resources.
-func DefaultSystemControllerServiceAccounts() []string { return defaultSystemControllerServiceAccounts }
+// DefaultSystemControllerServiceAccounts returns a copy of the built-in
+// control-plane service accounts allowed to create Flux-labelled derived
+// resources and delete Flux-applied resources during normal cluster lifecycle.
+func DefaultSystemControllerServiceAccounts() []string {
+	return slices.Clone(defaultSystemControllerServiceAccounts)
+}

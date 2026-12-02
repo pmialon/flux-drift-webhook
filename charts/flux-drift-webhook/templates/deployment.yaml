@@ -94,6 +94,12 @@ spec:
             {{- with .Values.config.systemControllerSas }}
             - --system-controller-sas={{ . }}
             {{- end }}
+            {{- if .Values.config.enablePprof }}
+            - --enable-pprof=true
+            {{- end }}
+            {{- if ne .Values.config.defaultReconcilerSa "flux-reconciler" }}
+            - --default-reconciler-sa={{ .Values.config.defaultReconcilerSa }}
+            {{- end }}
             {{- if ne .Values.webhook.failurePolicy "Ignore" }}
             - --failure-policy={{ .Values.webhook.failurePolicy }}
             {{- end }}
