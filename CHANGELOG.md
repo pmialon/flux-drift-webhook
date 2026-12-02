@@ -9,6 +9,57 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 Nothing yet.
 
+## [0.4.3] - 2026-12-03
+
+Supply-chain CI/release hardening, graceful shutdown draining, dedicated
+webhook namespace support, optional NetworkPolicy egress, stricter linters,
+and full documentation sync.
+
+### Added
+
+- `--version` CLI flag and `VERSION`/`COMMIT` build-time `-ldflags` injection
+  (logged at startup and verified in `Dockerfile` and `Makefile`).
+- `.dockerignore` excluding non-build assets from Docker contexts.
+- Graceful `SIGTERM` draining: `--shutdown-delay` (`SHUTDOWN_DELAY` / Helm
+  `config.shutdownDelay`, default `3s`), a `shutting-down` `/readyz` gate
+  flipped unready immediately on signal while in-flight admission calls drain,
+  and `terminationGracePeriodSeconds: 30` in `deploy/base` and the Helm chart.
+- `--webhook-namespace` (`WEBHOOK_NAMESPACE`, defaults to `--flux-namespace`)
+  decoupling the webhook Service and leader-election Lease from the Flux
+  controller namespace, with full dedicated-namespace support in the Helm
+  chart (`--set config.fluxNamespace=flux-system`) and SSA-aligned VWC
+  exclusions.
+- Optional Egress policy support in the Helm chart
+  (`networkPolicy.egress.enabled` and `networkPolicy.egress.rules`).
+- Weekly `go-vulncheck` job in `.github/workflows/scan.yaml` alongside the
+  Trivy image CVE scan, plus `govulncheck` and `helm lint` gates in
+  `.github/workflows/release.yaml`.
+- Cosign verification instructions for container images, SLSA Build Level 3
+  provenance, OCI Helm charts, and release checksums bundles in `SECURITY.md`.
+
+### Changed
+
+- Hardened GitHub Actions workflows (`ci.yaml`, `release.yaml`, `scan.yaml`):
+  PR concurrency cancellation, explicit `timeout-minutes` on every job,
+  `persist-credentials: false` on all checkouts, SHA-256 checksum verification
+  for `kustomize`, expanded Helm `kubeconform` matrix (dev/prod, BYO-TLS,
+  dedicated namespace, egress), GHA BuildKit cache, `Chart.yaml` `appVersion`
+  release check, `docker/metadata-action` `flavor: latest=auto` (prereleases
+  never overwrite `:latest`), and pinned GoReleaser `v2.20.3`.
+- Switched `.github/dependabot.yaml` to weekly cadence across `gomod`,
+  `github-actions`, and `docker`, and added `golang.org/x/*` to the `gomod`
+  allowlist.
+- Tightened cosign OIDC `--certificate-identity-regexp` to `@refs/tags/v.*$`
+  in `.goreleaser.yaml` and `SECURITY.md`.
+- Hardened the Helm `test-connection` pod with
+  `automountServiceAccountToken: false`, `imagePullSecrets`, and minimal
+  resource requests/limits.
+- Enabled `goheader`, lowered `gocyclo` to `25`, removed the `comments`
+  exclusion preset in `.golangci.yml`, and documented exported identifiers and
+  packages.
+- Synchronised `README.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `DEVELOPMENT.md`,
+  and `charts/flux-drift-webhook/README.md` with all v0.4.x features and flags.
+
 ## [0.4.2] - 2026-12-02
 
 HelmRelease drift-ignore support, dry-run handling, hot-path accuracy and
@@ -307,7 +358,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.3...v0.4.0
