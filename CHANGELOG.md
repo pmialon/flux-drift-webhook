@@ -9,6 +9,44 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 Nothing yet.
 
+## [0.4.1] - 2026-12-02
+
+VWC lifecycle, alerting, and Helm networking/service fixes.
+
+### Added
+
+- `--webhook-service-name` (`WEBHOOK_SERVICE_NAME`), `--webhook-service-port`
+  (`WEBHOOK_SERVICE_PORT`), and `--cert-manager-inject-ca-from`
+  (`CERT_MANAGER_INJECT_CA_FROM`) flags wired from the Helm chart and base
+  manifests so custom Service names/ports stay aligned under SSA and
+  recreated VWCs self-heal `caBundle` automatically via `cert-manager`.
+- New Prometheus gauges `flux_drift_webhook_config_sync_success` and
+  `flux_drift_webhook_vwc_cabundle_valid`, plus pre-initialized
+  `flux_drift_webhook_config_updates_total{status="success"|"error"}`.
+- New `PrometheusRule` alerts `FluxDriftWebhookCABundleMissing` (critical),
+  `FluxDriftWebhookOwnerLookupErrors` (warning), and
+  `FluxDriftWebhookHighLatency` (warning).
+- Shared `config.BuildExcludedNamespaces` helper wired into both the VWC
+  reconciler and the admission handler so `--extra-excluded-namespaces` and
+  custom `--flux-namespace` values apply consistently in-handler.
+
+### Fixed
+
+- Split `NetworkPolicy` ingress rules for the `metrics` (`8080`) and `health`
+  (`8081`) ports in the Helm chart and Kustomize base so setting
+  `networkPolicy.metricsFrom` never blocks kubelet probes.
+- Removed `*.md` from `charts/flux-drift-webhook/.helmignore` so `README.md`
+  is preserved in packaged OCI charts (`helm show readme`).
+- Propagate non-`NotFound` errors during VWC `Get`, replace blind `Update`
+  event suppression with a semantic `vwcNeedsReconcile` predicate that
+  ignores `caBundle`-only mutations while reconciling rule/policy drift
+  immediately, bound controller failure backoff to 2m, scope the VWC
+  informer by `metadata.name`, and validate positive duration flags at
+  startup.
+- Fixed `FluxDriftWebhookConfigUpdateFailing` and
+  `FluxDriftWebhookOwnershipConflict` PromQL expressions so first-error and
+  new-series transitions alert reliably.
+
 ## [0.4.0] - 2026-12-02
 
 Security and admission-engine hardening release.
@@ -220,7 +258,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.1...v0.3.2
