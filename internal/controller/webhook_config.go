@@ -19,29 +19,41 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubeevents "k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/pmialon/flux-drift-webhook/internal/config"
 	"github.com/pmialon/flux-drift-webhook/internal/metrics"
 )
 
-// eventAction is the events/v1 action attached to every Event: the apiserver
-// rejects events.k8s.io Events without one, and each outcome stems from applying
-// the configuration.
-const eventAction = "Apply"
+const (
+	// eventAction is the events/v1 action attached to every Event: the apiserver
+	// rejects events.k8s.io Events without one, and each outcome stems from applying
+	// the configuration.
+	eventAction = "Apply"
+
+	// certManagerInjectCAAnnotation is the cert-manager cainjector annotation
+	// copied onto the VWC when CertManagerInjectCAFrom is configured.
+	certManagerInjectCAAnnotation = "cert-manager.io/inject-ca-from"
+
+	defaultWebhookServicePort int32 = 443
+	maxReconcileBackoff             = 2 * time.Minute
+)
 
 // WebhookConfigReconciler reconciles the ValidatingWebhookConfiguration that
 // selects Flux-managed resources, applying it via server-side apply.
@@ -63,8 +75,15 @@ type WebhookConfigReconciler struct {
 	WebhookNamespace string
 	// WebhookService is the name of the backing webhook Service.
 	WebhookService string
+	// WebhookServicePort is the port on the backing webhook Service. Zero
+	// defaults to 443.
+	WebhookServicePort int32
 	// WebhookPath is the admission request path served by the webhook.
 	WebhookPath string
+	// CertManagerInjectCAFrom, when non-empty (e.g. "<ns>/<cert-name>"), is
+	// applied as the cert-manager.io/inject-ca-from annotation on the VWC so an
+	// out-of-band delete self-heals its caBundle automatically via cainjector.
+	CertManagerInjectCAFrom string
 	// ResyncInterval is the requeue interval between re-applies.
 	ResyncInterval time.Duration
 	// FailurePolicy is applied to both webhook entries (--failure-policy).
@@ -96,27 +115,37 @@ func (r *WebhookConfigReconciler) Reconcile(ctx context.Context, _ ctrl.Request)
 
 	rules := wildcardRules()
 
-	// A VWC deleted out-of-band is rebuilt from scratch by the apply below,
-	// but the cert-manager inject-ca-from annotation only lives in the
-	// deployed manifest (see buildWebhookEntry), so the recreated object has
-	// no caBundle and every admission call fails TLS — fail-open under the
-	// failurePolicy Ignore this controller applies. Detect that case and
-	// surface it: it is invisible otherwise.
+	// Detect an out-of-band delete so from-scratch recreation is surfaced via a
+	// Warning Event, while propagating transient/RBAC Get failures instead of
+	// masking them as a normal steady-state apply.
 	recreating := false
-	if err := r.Get(ctx, client.ObjectKey{Name: r.WebhookName},
-		&admissionregistrationv1.ValidatingWebhookConfiguration{}); apierrors.IsNotFound(err) {
+	existing := &admissionregistrationv1.ValidatingWebhookConfiguration{}
+	if err := r.Get(ctx, client.ObjectKey{Name: r.WebhookName}, existing); err != nil {
+		if !apierrors.IsNotFound(err) {
+			r.Metrics.RecordConfigUpdate("error")
+			r.Metrics.SetConfigSyncSuccess(false)
+			r.event(ref, corev1.EventTypeWarning, "ConfigUpdateFailed", "failed to get ValidatingWebhookConfiguration: %v", err)
+			log.Error(err, "failed to get ValidatingWebhookConfiguration")
+			return ctrl.Result{}, err
+		}
 		recreating = true
 	}
 
 	// SSA merges by webhook entry name, so they must match the deployed manifest
+	objMeta := metav1.ObjectMeta{
+		Name: r.WebhookName,
+	}
+	if r.CertManagerInjectCAFrom != "" {
+		objMeta.Annotations = map[string]string{
+			certManagerInjectCAAnnotation: r.CertManagerInjectCAFrom,
+		}
+	}
 	vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "admissionregistration.k8s.io/v1",
 			Kind:       "ValidatingWebhookConfiguration",
 		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name: r.WebhookName,
-		},
+		ObjectMeta: objMeta,
 		Webhooks: []admissionregistrationv1.ValidatingWebhook{
 			r.buildWebhookEntry("kustomize."+r.WebhookName, config.KustomizeLabelName, rules),
 			r.buildWebhookEntry("helm."+r.WebhookName, config.HelmLabelName, rules),
@@ -129,6 +158,7 @@ func (r *WebhookConfigReconciler) Reconcile(ctx context.Context, _ ctrl.Request)
 	uns, err := runtime.DefaultUnstructuredConverter.ToUnstructured(vwc)
 	if err != nil {
 		r.Metrics.RecordConfigUpdate("error")
+		r.Metrics.SetConfigSyncSuccess(false)
 		r.event(ref, corev1.EventTypeWarning, "ConfigUpdateFailed", "failed to convert ValidatingWebhookConfiguration: %v", err)
 		log.Error(err, "failed to convert ValidatingWebhookConfiguration to unstructured")
 		return ctrl.Result{}, err
@@ -136,17 +166,38 @@ func (r *WebhookConfigReconciler) Reconcile(ctx context.Context, _ ctrl.Request)
 	applyConfig := client.ApplyConfigurationFromUnstructured(&unstructured.Unstructured{Object: uns})
 	if err := r.Apply(ctx, applyConfig, client.ForceOwnership, client.FieldOwner("flux-drift-webhook")); err != nil {
 		r.Metrics.RecordConfigUpdate("error")
+		r.Metrics.SetConfigSyncSuccess(false)
 		r.event(ref, corev1.EventTypeWarning, "ConfigUpdateFailed", "failed to apply ValidatingWebhookConfiguration: %v", err)
 		log.Error(err, "failed to apply ValidatingWebhookConfiguration")
 		return ctrl.Result{}, err
 	}
 
 	r.Metrics.RecordConfigUpdate("success")
+	r.Metrics.SetConfigSyncSuccess(true)
+
+	// Observe whether the applied VWC currently carries a populated caBundle on
+	// every webhook entry so operators can alert on silent TLS fail-open windows.
+	var applied admissionregistrationv1.ValidatingWebhookConfiguration
+	if err := r.Get(ctx, client.ObjectKey{Name: r.WebhookName}, &applied); err == nil {
+		r.Metrics.SetCABundleValid(allCABundlesPresent(applied.Webhooks))
+	} else {
+		r.Metrics.SetCABundleValid(false)
+	}
+
 	if recreating {
-		r.event(ref, corev1.EventTypeWarning, "ConfigRecreated",
-			"ValidatingWebhookConfiguration %s was absent and has been recreated without the cert-manager caBundle annotation; "+
-				"admission calls fail TLS (fail-open under failurePolicy Ignore) until the deployment manifest is reapplied", r.WebhookName)
-		log.Info("recreated absent ValidatingWebhookConfiguration; reapply the deployment manifest to restore the cert-manager annotation")
+		if r.CertManagerInjectCAFrom != "" {
+			r.event(ref, corev1.EventTypeWarning, "ConfigRecreated",
+				"ValidatingWebhookConfiguration %s was absent and has been recreated with %s=%s; "+
+					"admission calls fail open until cert-manager cainjector injects the caBundle",
+				r.WebhookName, certManagerInjectCAAnnotation, r.CertManagerInjectCAFrom)
+			log.Info("recreated absent ValidatingWebhookConfiguration with cert-manager inject-ca-from annotation",
+				"injectCAFrom", r.CertManagerInjectCAFrom)
+		} else {
+			r.event(ref, corev1.EventTypeWarning, "ConfigRecreated",
+				"ValidatingWebhookConfiguration %s was absent and has been recreated without the cert-manager caBundle annotation; "+
+					"admission calls fail TLS (fail-open under failurePolicy Ignore) until the deployment manifest is reapplied", r.WebhookName)
+			log.Info("recreated absent ValidatingWebhookConfiguration; reapply the deployment manifest to restore the cert-manager annotation")
+		}
 	}
 	r.event(ref, corev1.EventTypeNormal, "ConfigUpdated", "updated ValidatingWebhookConfiguration with %d rules", len(rules))
 	log.V(1).Info("updated ValidatingWebhookConfiguration", "rulesCount", len(rules))
@@ -189,6 +240,10 @@ func (r *WebhookConfigReconciler) buildWebhookEntry(
 		timeoutSeconds = 3
 	}
 	matchPolicy := admissionregistrationv1.Equivalent
+	servicePort := r.WebhookServicePort
+	if servicePort <= 0 {
+		servicePort = defaultWebhookServicePort
+	}
 	return admissionregistrationv1.ValidatingWebhook{
 		Name:  name,
 		Rules: rules,
@@ -197,6 +252,7 @@ func (r *WebhookConfigReconciler) buildWebhookEntry(
 				Name:      r.WebhookService,
 				Namespace: r.WebhookNamespace,
 				Path:      &r.WebhookPath,
+				Port:      &servicePort,
 			},
 		},
 		NamespaceSelector: &metav1.LabelSelector{
@@ -228,16 +284,7 @@ func (r *WebhookConfigReconciler) buildWebhookEntry(
 // order mirrors the deployed manifests — the values list is atomic under SSA,
 // so both appliers must produce the exact same value.
 func (r *WebhookConfigReconciler) excludedNamespaces() []string {
-	excluded := []string{"kube-system", "kube-public", "kube-node-lease"}
-	if r.WebhookNamespace != "" && !slices.Contains(excluded, r.WebhookNamespace) {
-		excluded = append(excluded, r.WebhookNamespace)
-	}
-	for _, ns := range r.ExtraExcludedNamespaces {
-		if ns != "" && !slices.Contains(excluded, ns) {
-			excluded = append(excluded, ns)
-		}
-	}
-	return excluded
+	return config.BuildExcludedNamespaces(r.WebhookNamespace, r.ExtraExcludedNamespaces)
 }
 
 // matchConditions returns the CEL pre-filters carrying the API-group exclusions,
@@ -292,14 +339,11 @@ func (r *WebhookConfigReconciler) event(obj runtime.Object, eventtype, reason, m
 }
 
 // SetupWithManager registers the reconciler with the manager. It watches only
-// the managed ValidatingWebhookConfiguration (by name) and deliberately ignores
-// Update events to avoid a reconcile loop with cert-manager-cainjector.
+// the managed ValidatingWebhookConfiguration (by name) and reconciles on
+// Create, Delete, and semantic spec/rule Update events while ignoring pure
+// metadata or caBundle-only updates (preventing loops with
+// cert-manager-cainjector).
 func (r *WebhookConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Only react to Create/Delete, never Update.
-	// Updates from cert-manager-cainjector (caBundle injection) would
-	// trigger a reconcile loop: APPLY → cainjector PUT → watch fires →
-	// APPLY → ... flooding the API server. Periodic reconciliation via
-	// RequeueAfter (ResyncInterval) is sufficient.
 	nameFilter := func(obj client.Object) bool {
 		return obj.GetName() == r.WebhookName
 	}
@@ -307,12 +351,18 @@ func (r *WebhookConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("webhook-config").
 		For(&admissionregistrationv1.ValidatingWebhookConfiguration{}).
+		WithOptions(ctrlcontroller.Options{
+			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](
+				time.Second,
+				maxReconcileBackoff,
+			),
+		}).
 		WithEventFilter(predicate.Funcs{
 			CreateFunc: func(e event.CreateEvent) bool {
 				return nameFilter(e.Object)
 			},
-			UpdateFunc: func(_ event.UpdateEvent) bool {
-				return false
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return vwcNeedsReconcile(e.ObjectOld, e.ObjectNew, r.WebhookName, r.CertManagerInjectCAFrom)
 			},
 			DeleteFunc: func(e event.DeleteEvent) bool {
 				return nameFilter(e.Object)
@@ -322,6 +372,53 @@ func (r *WebhookConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			},
 		}).
 		Complete(r)
+}
+
+// vwcNeedsReconcile reports whether an Update event on the managed VWC altered
+// any semantic webhook field (rules, selectors, failurePolicy, timeout, service,
+// matchConditions) or removed/changed the managed cert-manager annotation.
+// Updates that touch only metadata (resourceVersion, managedFields) or
+// clientConfig.caBundle (cert-manager-cainjector) return false so no reconcile
+// loop can occur.
+func vwcNeedsReconcile(oldObj, newObj client.Object, webhookName, expectedInjectCAFrom string) bool {
+	if newObj == nil || newObj.GetName() != webhookName {
+		return false
+	}
+	oldVWC, okOld := oldObj.(*admissionregistrationv1.ValidatingWebhookConfiguration)
+	newVWC, okNew := newObj.(*admissionregistrationv1.ValidatingWebhookConfiguration)
+	if !okOld || !okNew {
+		return false
+	}
+	if expectedInjectCAFrom != "" {
+		if newVWC.Annotations[certManagerInjectCAAnnotation] != expectedInjectCAFrom {
+			return true
+		}
+	}
+	return !apiequality.Semantic.DeepEqual(stripCABundles(oldVWC.Webhooks), stripCABundles(newVWC.Webhooks))
+}
+
+func stripCABundles(webhooks []admissionregistrationv1.ValidatingWebhook) []admissionregistrationv1.ValidatingWebhook {
+	if len(webhooks) == 0 {
+		return nil
+	}
+	out := make([]admissionregistrationv1.ValidatingWebhook, len(webhooks))
+	for i := range webhooks {
+		webhooks[i].DeepCopyInto(&out[i])
+		out[i].ClientConfig.CABundle = nil
+	}
+	return out
+}
+
+func allCABundlesPresent(webhooks []admissionregistrationv1.ValidatingWebhook) bool {
+	if len(webhooks) == 0 {
+		return false
+	}
+	for i := range webhooks {
+		if len(webhooks[i].ClientConfig.CABundle) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func ptr[T any](v T) *T {

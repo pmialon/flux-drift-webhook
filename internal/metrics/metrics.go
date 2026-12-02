@@ -39,6 +39,8 @@ type Metrics struct {
 	ownershipConflictsTotal *prometheus.CounterVec
 	latencySeconds          *prometheus.HistogramVec
 	configUpdatesTotal      *prometheus.CounterVec
+	configSyncSuccess       prometheus.Gauge
+	vwcCABundleValid        prometheus.Gauge
 	ownerLookupErrorsTotal  *prometheus.CounterVec
 }
 
@@ -100,6 +102,18 @@ func NewMetricsWithRegistry(reg prometheus.Registerer) *Metrics {
 			},
 			[]string{"status"},
 		),
+		configSyncSuccess: prometheus.NewGauge(
+			prometheus.GaugeOpts{
+				Name: "flux_drift_webhook_config_sync_success",
+				Help: "Whether the last ValidatingWebhookConfiguration reconciliation succeeded (1) or failed (0)",
+			},
+		),
+		vwcCABundleValid: prometheus.NewGauge(
+			prometheus.GaugeOpts{
+				Name: "flux_drift_webhook_vwc_cabundle_valid",
+				Help: "Whether all ValidatingWebhookConfiguration entries currently carry a non-empty caBundle (1) or not (0)",
+			},
+		),
 		ownerLookupErrorsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "flux_drift_webhook_owner_lookup_errors_total",
@@ -112,12 +126,19 @@ func NewMetricsWithRegistry(reg prometheus.Registerer) *Metrics {
 		),
 	}
 
+	// Pre-initialize bounded status series so rate()/increase() alerts work on
+	// the very first error instead of missing the 0 -> 1 series creation edge.
+	m.configUpdatesTotal.WithLabelValues("success").Add(0)
+	m.configUpdatesTotal.WithLabelValues("error").Add(0)
+
 	reg.MustRegister(
 		m.requestsTotal,
 		m.denialsTotal,
 		m.ownershipConflictsTotal,
 		m.latencySeconds,
 		m.configUpdatesTotal,
+		m.configSyncSuccess,
+		m.vwcCABundleValid,
 		m.ownerLookupErrorsTotal,
 	)
 
@@ -170,6 +191,33 @@ func (m *Metrics) RecordConfigUpdate(status string) {
 		return
 	}
 	m.configUpdatesTotal.WithLabelValues(status).Inc()
+}
+
+// SetConfigSyncSuccess sets flux_drift_webhook_config_sync_success to 1 when
+// the latest VWC reconciliation succeeded, or 0 on error. Nil-safe.
+func (m *Metrics) SetConfigSyncSuccess(ok bool) {
+	if m == nil || m.configSyncSuccess == nil {
+		return
+	}
+	if ok {
+		m.configSyncSuccess.Set(1)
+		return
+	}
+	m.configSyncSuccess.Set(0)
+}
+
+// SetCABundleValid sets flux_drift_webhook_vwc_cabundle_valid to 1 when every
+// entry on the managed ValidatingWebhookConfiguration has a non-empty caBundle,
+// or 0 otherwise. Nil-safe.
+func (m *Metrics) SetCABundleValid(valid bool) {
+	if m == nil || m.vwcCABundleValid == nil {
+		return
+	}
+	if valid {
+		m.vwcCABundleValid.Set(1)
+		return
+	}
+	m.vwcCABundleValid.Set(0)
 }
 
 // Timer measures the latency of a single admission request.

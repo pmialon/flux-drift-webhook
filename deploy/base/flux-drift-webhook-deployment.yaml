@@ -26,6 +26,7 @@ spec:
             - --cert-dir=/certs
             - --log-encoding=json
             - --enable-leader-election=true
+            - --cert-manager-inject-ca-from=flux-system/flux-drift-webhook
           env:
             # Without this the runtime sizes P to the NODE's core count, not the
             # container's share, over-subscribing on a small pod. One P is enough:

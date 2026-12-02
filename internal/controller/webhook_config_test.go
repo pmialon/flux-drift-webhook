@@ -18,18 +18,22 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/pmialon/flux-drift-webhook/internal/config"
 	"github.com/pmialon/flux-drift-webhook/internal/metrics"
@@ -415,4 +419,201 @@ func TestMatchConditions(t *testing.T) {
 				config.ExcludedGroupAdmission)
 		}
 	})
+}
+
+func TestVWCNeedsReconcile(t *testing.T) {
+	r := &WebhookConfigReconciler{
+		WebhookName:      "test-webhook",
+		WebhookNamespace: "flux-system",
+		WebhookService:   "flux-drift-webhook",
+		WebhookPath:      "/validate",
+	}
+	base := &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "test-webhook",
+			ResourceVersion: "1",
+			Annotations:     map[string]string{certManagerInjectCAAnnotation: "flux-system/flux-drift-webhook"},
+		},
+		Webhooks: []admissionregistrationv1.ValidatingWebhook{
+			r.buildWebhookEntry("kustomize.test-webhook", config.KustomizeLabelName, wildcardRules()),
+			r.buildWebhookEntry("helm.test-webhook", config.HelmLabelName, wildcardRules()),
+		},
+	}
+
+	t.Run("ignores caBundle-only update from cainjector", func(t *testing.T) {
+		updated := base.DeepCopy()
+		updated.ResourceVersion = "2"
+		updated.Webhooks[0].ClientConfig.CABundle = []byte("cert-pem")
+		updated.Webhooks[1].ClientConfig.CABundle = []byte("cert-pem")
+		if vwcNeedsReconcile(base, updated, "test-webhook", "flux-system/flux-drift-webhook") {
+			t.Error("expected false for caBundle-only update (would loop with cainjector)")
+		}
+	})
+
+	t.Run("reconciles when rules are tampered", func(t *testing.T) {
+		updated := base.DeepCopy()
+		updated.Webhooks[0].Rules = nil
+		if !vwcNeedsReconcile(base, updated, "test-webhook", "flux-system/flux-drift-webhook") {
+			t.Error("expected true when rules are modified")
+		}
+	})
+
+	t.Run("reconciles when failurePolicy is altered", func(t *testing.T) {
+		updated := base.DeepCopy()
+		failPolicy := admissionregistrationv1.Fail
+		updated.Webhooks[0].FailurePolicy = &failPolicy
+		if !vwcNeedsReconcile(base, updated, "test-webhook", "flux-system/flux-drift-webhook") {
+			t.Error("expected true when failurePolicy is modified")
+		}
+	})
+
+	t.Run("reconciles when managed cert-manager annotation is removed", func(t *testing.T) {
+		updated := base.DeepCopy()
+		updated.Annotations = nil
+		if !vwcNeedsReconcile(base, updated, "test-webhook", "flux-system/flux-drift-webhook") {
+			t.Error("expected true when managed cert-manager.io/inject-ca-from annotation is stripped")
+		}
+	})
+
+	t.Run("ignores unrelated VWC", func(t *testing.T) {
+		other := base.DeepCopy()
+		other.Name = "other-webhook"
+		other.Webhooks = nil
+		if vwcNeedsReconcile(base, other, "test-webhook", "") {
+			t.Error("expected false for unrelated VWC name")
+		}
+	})
+}
+
+func TestReconcile_GetErrorPropagated(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = admissionregistrationv1.AddToScheme(scheme)
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+				return errors.New("forbidden")
+			},
+		}).
+		Build()
+
+	reg := prometheus.NewRegistry()
+	m := metrics.NewMetricsWithRegistry(reg)
+	recorder := events.NewFakeRecorder(10)
+
+	r := &WebhookConfigReconciler{
+		Client:           fakeClient,
+		Metrics:          m,
+		EventRecorder:    recorder,
+		WebhookName:      "test-webhook",
+		WebhookNamespace: "flux-system",
+		WebhookService:   "flux-drift-webhook",
+		WebhookPath:      "/validate",
+		ResyncInterval:   5 * time.Minute,
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: "test-webhook"},
+	}); err == nil {
+		t.Fatal("expected Reconcile() to propagate non-NotFound Get error")
+	}
+
+	select {
+	case ev := <-recorder.Events:
+		if !strings.Contains(ev, "Warning ConfigUpdateFailed") {
+			t.Errorf("expected ConfigUpdateFailed event, got %q", ev)
+		}
+	default:
+		t.Error("expected ConfigUpdateFailed event on Get error")
+	}
+
+	if got := gaugeValue(t, reg, "flux_drift_webhook_config_sync_success"); got != 0 {
+		t.Errorf("config_sync_success = %v, want 0", got)
+	}
+}
+
+func TestReconcile_CustomServicePortCertManagerAndCABundleGauge(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = admissionregistrationv1.AddToScheme(scheme)
+
+	existing := &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-webhook"},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build()
+
+	reg := prometheus.NewRegistry()
+	m := metrics.NewMetricsWithRegistry(reg)
+
+	r := &WebhookConfigReconciler{
+		Client:                  fakeClient,
+		Metrics:                 m,
+		WebhookName:             "test-webhook",
+		WebhookNamespace:        "flux-system",
+		WebhookService:          "custom-svc",
+		WebhookServicePort:      8443,
+		WebhookPath:             "/validate",
+		CertManagerInjectCAFrom: "flux-system/custom-cert",
+		ResyncInterval:          5 * time.Minute,
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: "test-webhook"},
+	}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	var vwc admissionregistrationv1.ValidatingWebhookConfiguration
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: "test-webhook"}, &vwc); err != nil {
+		t.Fatalf("Get VWC: %v", err)
+	}
+	if vwc.Annotations[certManagerInjectCAAnnotation] != "flux-system/custom-cert" {
+		t.Errorf("inject-ca-from annotation = %q, want flux-system/custom-cert", vwc.Annotations[certManagerInjectCAAnnotation])
+	}
+	for _, wh := range vwc.Webhooks {
+		if wh.ClientConfig.Service == nil || wh.ClientConfig.Service.Name != "custom-svc" {
+			t.Errorf("entry %s service = %+v, want custom-svc", wh.Name, wh.ClientConfig.Service)
+		}
+		if wh.ClientConfig.Service.Port == nil || *wh.ClientConfig.Service.Port != 8443 {
+			t.Errorf("entry %s service port = %v, want 8443", wh.Name, wh.ClientConfig.Service.Port)
+		}
+	}
+	if got := gaugeValue(t, reg, "flux_drift_webhook_config_sync_success"); got != 1 {
+		t.Errorf("config_sync_success = %v, want 1", got)
+	}
+	// No caBundle on the fake VWC yet -> gauge is 0.
+	if got := gaugeValue(t, reg, "flux_drift_webhook_vwc_cabundle_valid"); got != 0 {
+		t.Errorf("vwc_cabundle_valid = %v, want 0 before caBundle injection", got)
+	}
+
+	// Simulate cainjector populating caBundle on both entries.
+	for i := range vwc.Webhooks {
+		vwc.Webhooks[i].ClientConfig.CABundle = []byte("fake-ca-bundle")
+	}
+	if err := fakeClient.Update(context.Background(), &vwc); err != nil {
+		t.Fatalf("Update VWC with caBundle: %v", err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: "test-webhook"},
+	}); err != nil {
+		t.Fatalf("second Reconcile() error = %v", err)
+	}
+	if got := gaugeValue(t, reg, "flux_drift_webhook_vwc_cabundle_valid"); got != 1 {
+		t.Errorf("vwc_cabundle_valid = %v, want 1 after caBundle injection", got)
+	}
+}
+
+func gaugeValue(t *testing.T, reg *prometheus.Registry, name string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() == name && len(mf.GetMetric()) > 0 {
+			return mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatalf("gauge %q not found in registry (collected %d metrics)", name, testutil.CollectAndCount(reg))
+	return 0
 }

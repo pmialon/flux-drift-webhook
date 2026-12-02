@@ -48,10 +48,11 @@ securityContext:
 service:
   type: ClusterIP
   # Service port (the API server connects here); targetPort is ports.webhook.
+  # Passed to the controller via --webhook-service-port when non-default.
   port: 443
-  # -- Service name. PINNED to the controller's hard-coded WebhookService
-  # ("flux-drift-webhook"); changing it breaks the webhook unless the controller
-  # is rebuilt. Defaults to the chart name.
+  # -- Optional Service name override (defaults to the release fullname).
+  # Passed to the controller via --webhook-service-name when non-default so SSA
+  # stays aligned with the deployed Service and VWC.
   name: ""
 
 # Container/flag ports.
@@ -149,10 +150,10 @@ webhook:
 
 networkPolicy:
   enabled: true
-  # -- Optional ingress peers allowed to reach the metrics and health ports
+  # -- Optional ingress peers allowed to reach the metrics port
   # (NetworkPolicyPeer list, e.g. a namespaceSelector for the monitoring
-  # namespace). Empty = unrestricted, matching deploy/base. The webhook port
-  # stays open to any peer regardless (the API server must always reach it).
+  # namespace). Empty = unrestricted, matching deploy/base. Both the webhook
+  # port (API server) and health-probe port (kubelet) stay open regardless.
   metricsFrom: []
 
 podMonitor:

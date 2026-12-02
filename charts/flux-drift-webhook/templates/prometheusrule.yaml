@@ -38,7 +38,9 @@ spec:
           # The controller re-applies the ValidatingWebhookConfiguration on
           # --vwc-resync-interval; persistent errors mean the VWC may not match
           # the intended rules and protection may be silently disarmed.
-          expr: rate(flux_drift_webhook_config_updates_total{status="error"}[10m]) > 0
+          expr: >-
+            flux_drift_webhook_config_sync_success == 0
+            or sum(rate(flux_drift_webhook_config_updates_total{status="error"}[15m])) > 0
           for: 10m
           labels:
             severity: critical
@@ -49,6 +51,20 @@ spec:
               apply its ValidatingWebhookConfiguration for 10m. Drift
               protection may be disarmed. Check the webhook logs and RBAC on
               validatingwebhookconfigurations.
+        - alert: FluxDriftWebhookCABundleMissing
+          # Fires when any webhook entry on the managed VWC lacks a caBundle:
+          # TLS fails on every admission call (fail-open under failurePolicy
+          # Ignore, or cluster-wide write outage under Fail).
+          expr: flux_drift_webhook_vwc_cabundle_valid == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: ValidatingWebhookConfiguration is missing a caBundle
+            description: >-
+              One or more webhook entries on {{ include "flux-drift-webhook.webhookName" . }}
+              have an empty clientConfig.caBundle for 5m. Check cert-manager
+              cainjector or tls.caBundle configuration in {{ .Release.Namespace }}.
         - alert: FluxDriftWebhookDenySpike
           # A sustained denial rate means something is repeatedly fighting
           # drift prevention — an attack, or a misconfiguration starving a
@@ -66,8 +82,15 @@ spec:
               logs to identify the caller.
         - alert: FluxDriftWebhookOwnershipConflict
           # Two Flux reconcilers are flipping the ownership labels of the same
-          # resource — each reconciliation rewrites the other's work.
-          expr: increase(flux_drift_webhook_ownership_conflicts_total[15m]) > 0
+          # resource — each reconciliation rewrites the other's work. The
+          # second branch catches newly created series (0 -> 1) that increase()
+          # alone misses until a second sample arrives.
+          expr: >-
+            sum by (kind, previous_owner, new_owner) (increase(flux_drift_webhook_ownership_conflicts_total[15m])) > 0
+            or (
+              sum by (kind, previous_owner, new_owner) (flux_drift_webhook_ownership_conflicts_total) > 0
+              unless sum by (kind, previous_owner, new_owner) (flux_drift_webhook_ownership_conflicts_total offset 15m) > 0
+            )
           labels:
             severity: warning
           annotations:
@@ -77,4 +100,30 @@ spec:
               last 15m: two Kustomizations/HelmReleases are managing the same
               object. Use the previous_owner/new_owner labels to find the pair
               and give the resource a single owner.
+        - alert: FluxDriftWebhookOwnerLookupErrors
+          # Owner lookup failures cause CREATE inventory checks and .spec.ignore
+          # waivers to fail closed.
+          expr: sum(rate(flux_drift_webhook_owner_lookup_errors_total[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Flux owner lookups are failing
+            description: >-
+              {{ include "flux-drift-webhook.fullname" . }} failed to read
+              owning Kustomization/HelmRelease objects for 10m. Check informer
+              cache health and RBAC on kustomizations/helmreleases.
+        - alert: FluxDriftWebhookHighLatency
+          # Tail latency approaching the 3s VWC timeout risks silent fail-open
+          # allowances under failurePolicy Ignore.
+          expr: histogram_quantile(0.99, sum by (le) (rate(flux_drift_webhook_latency_seconds_bucket[5m]))) > 2
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: High admission webhook p99 latency
+            description: >-
+              {{ include "flux-drift-webhook.fullname" . }} p99 admission
+              latency exceeded 2s for 5m (approaching the VWC timeout). Check
+              API server latency and cache sync health.
 {{- end }}

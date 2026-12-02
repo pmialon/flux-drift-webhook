@@ -288,3 +288,26 @@ func TestIntegration_Reconcile_MatchConditionsIdempotent(t *testing.T) {
 		g.Expect(entry.MatchConditions).To(HaveLen(len(config.ExcludedGroups())), "entry %s", entry.Name)
 	}
 }
+
+func TestIntegration_Reconcile_CertManagerAnnotationAndServicePort(t *testing.T) {
+	g := NewWithT(t)
+	ctx := ctrl.LoggerInto(context.Background(), testr.New(t))
+	seedVWC(t, g)
+
+	r := newReconciler(t, nil)
+	r.WebhookServicePort = 8443
+	r.CertManagerInjectCAFrom = "flux-system/flux-drift-webhook"
+
+	_, err := r.Reconcile(ctx, ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: itWebhookName},
+	})
+	g.Expect(err).NotTo(HaveOccurred())
+
+	var got admissionregistrationv1.ValidatingWebhookConfiguration
+	g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: itWebhookName}, &got)).To(Succeed())
+	g.Expect(got.Annotations).To(HaveKeyWithValue("cert-manager.io/inject-ca-from", "flux-system/flux-drift-webhook"))
+	for _, entry := range got.Webhooks {
+		g.Expect(entry.ClientConfig.Service).NotTo(BeNil())
+		g.Expect(entry.ClientConfig.Service.Port).To(HaveValue(Equal(int32(8443))))
+	}
+}

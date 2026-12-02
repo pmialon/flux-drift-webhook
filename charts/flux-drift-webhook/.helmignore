@@ -8,6 +8,6 @@
 *.bak
 *.tmp
 *~
-# Repo docs and CI helpers are not part of the packaged chart.
-*.md
+# CI helper values are not part of the packaged chart. Keep README.md so
+# `helm show readme` and ArtifactHub display the chart documentation.
 ci/

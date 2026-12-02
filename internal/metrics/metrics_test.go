@@ -131,5 +131,38 @@ func TestSanitizeLabels(t *testing.T) {
 	nilMetrics.RecordDenial("UPDATE", "Pod")
 	nilMetrics.RecordOwnershipConflict("Pod", "a/b", "c/d")
 	nilMetrics.RecordConfigUpdate("success")
+	nilMetrics.SetConfigSyncSuccess(true)
+	nilMetrics.SetCABundleValid(true)
 	nilMetrics.StartTimer("UPDATE").ObserveDuration()
+}
+
+func TestConfigHealthMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMetricsWithRegistry(reg)
+
+	// config_updates_total{status="success"|"error"} must be pre-initialized to 0.
+	if got := testutil.ToFloat64(m.configUpdatesTotal.WithLabelValues("success")); got != 0 {
+		t.Errorf("initial success count = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(m.configUpdatesTotal.WithLabelValues("error")); got != 0 {
+		t.Errorf("initial error count = %v, want 0", got)
+	}
+
+	m.SetConfigSyncSuccess(true)
+	if got := testutil.ToFloat64(m.configSyncSuccess); got != 1 {
+		t.Errorf("configSyncSuccess = %v, want 1", got)
+	}
+	m.SetConfigSyncSuccess(false)
+	if got := testutil.ToFloat64(m.configSyncSuccess); got != 0 {
+		t.Errorf("configSyncSuccess = %v, want 0", got)
+	}
+
+	m.SetCABundleValid(true)
+	if got := testutil.ToFloat64(m.vwcCABundleValid); got != 1 {
+		t.Errorf("vwcCABundleValid = %v, want 1", got)
+	}
+	m.SetCABundleValid(false)
+	if got := testutil.ToFloat64(m.vwcCABundleValid); got != 0 {
+		t.Errorf("vwcCABundleValid = %v, want 0", got)
+	}
 }
