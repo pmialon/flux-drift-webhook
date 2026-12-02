@@ -5,10 +5,10 @@ community's.
 
 ## Prerequisites
 - **Go 1.27.4+**
-- **kustomize 5.4+** and **kubectl**
+- **kustomize 5.4+**, **kubectl**, and **helm** (plus **kubeconform** for offline schema checks)
 - **Docker** or **Podman** (for image builds / e2e)
 - **golangci-lint v2** (for `make lint`)
-- For e2e: **kind** and a local cert-manager manifest at `e2e/cert-manager.yaml`
+- For e2e: **kind** (all third-party manifests — cert-manager, Prometheus Operator CRDs, Flux and podinfo — are already vendored under `e2e/`)
 
 The manager is bootstrapped on [`fluxcd/pkg/runtime`](https://pkg.go.dev/github.com/fluxcd/pkg/runtime)
 (logger, leader election, events, pprof and probes option structs) with flags bound via `pflag`.
@@ -45,9 +45,10 @@ make ci              # local full-gate aggregate: verify + verify-docker + test-
 - Full end-to-end on a kind cluster: `make test-e2e`.
 
 ### CI gates
-On top of `make verify`, the pipeline adds `fuzz-smoketest`, `verify-codegen`, the
-`test-integration` envtest gate, and the `e2e` kind job (audit + enforce suites — the only
-automated proof the webhook blocks). Releases are gated on a `test` job (vet, race tests,
+On top of `make verify`, the pipeline adds `govulncheck`, `fuzz-smoketest`, `verify-codegen`, the
+`test-integration` envtest matrix (1.30.3 and 1.37.0), `manifests`/`helm` (`kubeconform`), multi-arch
+`build`, and the `e2e` kind job (audit + enforce + live Helm install/test — the automated proof the
+webhook blocks). Releases are gated on a `test` job (`vet`, race tests, `govulncheck`, `helm lint`,
 envtest) so a tag never publishes untested code. Locally, `make ci` is the full-gate aggregate
 (`verify` + `verify-docker` + `test-integration` + `fuzz-smoketest` + `test-e2e`).
 
@@ -55,8 +56,12 @@ envtest) so a tag never publishes untested code. Locally, `make ci` is the full-
 A Helm chart in [`charts/flux-drift-webhook/`](charts/flux-drift-webhook) is an alternative to the
 Kustomize manifests in `deploy/`. Lint and render it locally:
 ```sh
-helm lint charts/flux-drift-webhook
+helm lint charts/flux-drift-webhook -n flux-system
+helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/dev-values.yaml
+helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/prod-values.yaml
 helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system | kubeconform -strict -ignore-missing-schemas -summary
+# Dedicated-namespace install example:
+helm template flux-drift-webhook charts/flux-drift-webhook -n flux-drift-webhook-system --set config.fluxNamespace=flux-system | kubeconform -strict -ignore-missing-schemas -summary
 ```
 GitHub Actions lints the chart on every pull request (the `helm` job) and publishes it to
 `oci://ghcr.io/pmialon/charts/flux-drift-webhook` on `vX.Y.Z` tags (the release workflow). Keep the

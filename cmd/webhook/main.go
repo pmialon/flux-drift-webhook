@@ -20,6 +20,7 @@ limitations under the License.
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -55,114 +57,132 @@ import (
 	webhookhandler "github.com/pmialon/flux-drift-webhook/internal/webhook"
 )
 
-var scheme = runtime.NewScheme()
+var (
+	// version and commit are overridden at link time via -ldflags.
+	version = "dev"
+	commit  = "unknown"
+
+	scheme = runtime.NewScheme()
+)
 
 func init() {
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = admissionregistrationv1.AddToScheme(scheme)
 }
 
-func main() {
-	var (
-		webhookPort             int
-		metricsAddr             string
-		healthAddr              string
-		certDir                 string
-		auditOnly               bool
-		fluxNamespace           string
-		webhookName             string
-		vwcResyncInterval       time.Duration
-		discoveryInterval       time.Duration
-		namespaceLabel          string
-		namespaceLabelValue     string
-		namespaceFetchTimeout   time.Duration
-		systemControllerSAs     string
-		kubeAPIQPS              float32
-		kubeAPIBurst            int
-		failurePolicy           string
-		webhookTimeout          int32
-		extraExcludedNamespaces string
-		enablePprof             bool
-		defaultReconcilerSA     string
-		webhookServiceName      string
-		webhookServicePort      int32
-		certManagerInjectCAFrom string
-		allowDryRun             bool
+type webhookOptions struct {
+	showVersion             bool
+	webhookPort             int
+	metricsAddr             string
+	healthAddr              string
+	certDir                 string
+	auditOnly               bool
+	fluxNamespace           string
+	webhookNamespace        string
+	webhookName             string
+	vwcResyncInterval       time.Duration
+	discoveryInterval       time.Duration
+	namespaceLabel          string
+	namespaceLabelValue     string
+	namespaceFetchTimeout   time.Duration
+	systemControllerSAs     string
+	kubeAPIQPS              float32
+	kubeAPIBurst            int
+	failurePolicy           string
+	webhookTimeout          int32
+	extraExcludedNamespaces string
+	enablePprof             bool
+	defaultReconcilerSA     string
+	webhookServiceName      string
+	webhookServicePort      int32
+	certManagerInjectCAFrom string
+	allowDryRun             bool
+	shutdownDelay           time.Duration
 
-		leaderElectionOptions leaderelection.Options
-		loggerOptions         logger.Options
-	)
+	leaderElectionOptions leaderelection.Options
+	loggerOptions         logger.Options
+}
+
+func parseOptions() (webhookOptions, error) {
+	var opts webhookOptions
 
 	// Fail fast on malformed environment values: a typo silently falling back
 	// to a default is worse than a crash at startup.
 	resyncDefault, err := resyncIntervalDefault()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return opts, err
 	}
 	enablePprofDefault, err := getEnvBool("ENABLE_PPROF", false)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return opts, err
 	}
 	allowDryRunDefault, err := getEnvBool("ALLOW_DRY_RUN", false)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return opts, err
 	}
 	webhookServicePortDefault, err := getEnvInt32("WEBHOOK_SERVICE_PORT", 443)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return opts, err
+	}
+	shutdownDelayDefault, err := getEnvDuration("SHUTDOWN_DELAY", config.DefaultShutdownDelay)
+	if err != nil {
+		return opts, err
 	}
 	defaultReconcilerSADefault := getEnvAllowEmpty("DEFAULT_RECONCILER_SA", strings.Join(config.FluxReconcilerServiceAccounts(), ","))
 
-	flag.IntVar(&webhookPort, "webhook-port", config.DefaultWebhookPort, "Webhook server port")
-	flag.StringVar(&metricsAddr, "metrics-bind-addr", ":8080", "Metrics endpoint address")
-	flag.StringVar(&healthAddr, "health-probe-bind-addr", ":8081", "Health probe address")
-	flag.StringVar(&certDir, "cert-dir", config.DefaultCertDir, "TLS certificates directory")
-	flag.BoolVar(&auditOnly, "audit-only", false, "Audit-only mode (log without blocking)")
-	flag.StringVar(&fluxNamespace, "flux-namespace", getEnv("FLUX_NAMESPACE", config.FluxNamespaceDefault), "Flux namespace")
-	flag.StringVar(&webhookName, "webhook-name", getEnv("WEBHOOK_NAME", config.WebhookName), "ValidatingWebhookConfiguration name")
-	flag.DurationVar(&vwcResyncInterval, "vwc-resync-interval", resyncDefault,
+	flag.BoolVar(&opts.showVersion, "version", false, "Print version information and exit")
+	flag.IntVar(&opts.webhookPort, "webhook-port", config.DefaultWebhookPort, "Webhook server port")
+	flag.StringVar(&opts.metricsAddr, "metrics-bind-addr", ":8080", "Metrics endpoint address")
+	flag.StringVar(&opts.healthAddr, "health-probe-bind-addr", ":8081", "Health probe address")
+	flag.StringVar(&opts.certDir, "cert-dir", config.DefaultCertDir, "TLS certificates directory")
+	flag.BoolVar(&opts.auditOnly, "audit-only", false, "Audit-only mode (log without blocking)")
+	flag.StringVar(&opts.fluxNamespace, "flux-namespace", getEnv("FLUX_NAMESPACE", config.FluxNamespaceDefault),
+		"Namespace where Flux controllers run (used to recognise owning Flux reconciler ServiceAccounts)")
+	flag.StringVar(&opts.webhookNamespace, "webhook-namespace", getEnv("WEBHOOK_NAMESPACE", ""),
+		"Namespace where the webhook Service and leader-election Lease live (defaults to --flux-namespace)")
+	flag.StringVar(&opts.webhookName, "webhook-name", getEnv("WEBHOOK_NAME", config.WebhookName), "ValidatingWebhookConfiguration name")
+	flag.DurationVar(&opts.vwcResyncInterval, "vwc-resync-interval", resyncDefault,
 		"Interval between ValidatingWebhookConfiguration re-applies")
-	flag.DurationVar(&discoveryInterval, "discovery-interval", resyncDefault,
+	flag.DurationVar(&opts.discoveryInterval, "discovery-interval", resyncDefault,
 		"Deprecated alias for --vwc-resync-interval")
-	flag.StringVar(&namespaceLabel, "namespace-label", "", "Optional: namespace label key to filter webhook scope")
-	flag.StringVar(&namespaceLabelValue, "namespace-label-value", "", "Optional: namespace label value to match (requires namespace-label)")
-	flag.DurationVar(&namespaceFetchTimeout, "namespace-fetch-timeout", webhookhandler.DefaultNamespaceFetchTimeout, "Timeout for namespace label lookups")
-	flag.StringVar(&systemControllerSAs, "system-controller-sas", getEnv("SYSTEM_CONTROLLER_SAS", ""),
+	flag.StringVar(&opts.namespaceLabel, "namespace-label", "", "Optional: namespace label key to filter webhook scope")
+	flag.StringVar(&opts.namespaceLabelValue, "namespace-label-value", "", "Optional: namespace label value to match (requires namespace-label)")
+	flag.DurationVar(&opts.namespaceFetchTimeout, "namespace-fetch-timeout", webhookhandler.DefaultNamespaceFetchTimeout,
+		"Timeout for namespace label lookups")
+	flag.StringVar(&opts.systemControllerSAs, "system-controller-sas", getEnv("SYSTEM_CONTROLLER_SAS", ""),
 		"Extra control-plane identities (CSV of namespace:name SA shorthands or full system: usernames) "+
 			"allowed to create Flux-labelled derived resources and delete Flux-applied resources; "+
 			"merged with built-in defaults")
-	flag.Float32Var(&kubeAPIQPS, "kube-api-qps", 50.0, "The maximum queries-per-second of requests sent to the Kubernetes API.")
-	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 300, "The maximum burst queries-per-second of requests sent to the Kubernetes API.")
-	flag.StringVar(&failurePolicy, "failure-policy", getEnv("FAILURE_POLICY", string(admissionregistrationv1.Ignore)),
+	flag.Float32Var(&opts.kubeAPIQPS, "kube-api-qps", 50.0, "The maximum queries-per-second of requests sent to the Kubernetes API.")
+	flag.IntVar(&opts.kubeAPIBurst, "kube-api-burst", 300, "The maximum burst queries-per-second of requests sent to the Kubernetes API.")
+	flag.StringVar(&opts.failurePolicy, "failure-policy", getEnv("FAILURE_POLICY", string(admissionregistrationv1.Ignore)),
 		"failurePolicy the controller applies to both VWC entries (Ignore or Fail); "+
 			"must match the deployed manifest or the two SSA appliers churn")
-	flag.Int32Var(&webhookTimeout, "webhook-timeout", 3,
+	flag.Int32Var(&opts.webhookTimeout, "webhook-timeout", 3,
 		"timeoutSeconds the controller applies to both VWC entries (1-30); must match the deployed manifest")
-	flag.StringVar(&extraExcludedNamespaces, "extra-excluded-namespaces", getEnv("EXTRA_EXCLUDED_NAMESPACES", ""),
+	flag.StringVar(&opts.extraExcludedNamespaces, "extra-excluded-namespaces", getEnv("EXTRA_EXCLUDED_NAMESPACES", ""),
 		"CSV of extra namespaces appended to the VWC namespaceSelector exclusion list "+
-			"(after kube-system, kube-public, kube-node-lease and the Flux namespace); "+
+			"(after kube-system, kube-public, kube-node-lease, webhook namespace and Flux namespace); "+
 			"must match the deployed manifest order")
-	flag.BoolVar(&enablePprof, "enable-pprof", enablePprofDefault,
+	flag.BoolVar(&opts.enablePprof, "enable-pprof", enablePprofDefault,
 		"Expose /debug/pprof/* handlers on the metrics server port (disabled by default)")
-	flag.StringVar(&defaultReconcilerSA, "default-reconciler-sa", defaultReconcilerSADefault,
+	flag.StringVar(&opts.defaultReconcilerSA, "default-reconciler-sa", defaultReconcilerSADefault,
 		"CSV of fallback reconciler service account names accepted in the owning "+
 			"Kustomization/HelmRelease namespace when .spec.serviceAccountName is unset "+
 			"or the owner is unreadable; set to empty string to disable fallback")
-	flag.StringVar(&webhookServiceName, "webhook-service-name", getEnv("WEBHOOK_SERVICE_NAME", "flux-drift-webhook"),
+	flag.StringVar(&opts.webhookServiceName, "webhook-service-name", getEnv("WEBHOOK_SERVICE_NAME", "flux-drift-webhook"),
 		"Name of the backing Kubernetes Service referenced by the ValidatingWebhookConfiguration")
-	flag.Int32Var(&webhookServicePort, "webhook-service-port", webhookServicePortDefault,
+	flag.Int32Var(&opts.webhookServicePort, "webhook-service-port", webhookServicePortDefault,
 		"Port of the backing Kubernetes Service referenced by the ValidatingWebhookConfiguration (1-65535)")
-	flag.StringVar(&certManagerInjectCAFrom, "cert-manager-inject-ca-from", getEnv("CERT_MANAGER_INJECT_CA_FROM", ""),
+	flag.StringVar(&opts.certManagerInjectCAFrom, "cert-manager-inject-ca-from", getEnv("CERT_MANAGER_INJECT_CA_FROM", ""),
 		"Optional cert-manager.io/inject-ca-from annotation (<namespace>/<certificate>) applied to the VWC so recreated VWCs self-heal their caBundle")
-	flag.BoolVar(&allowDryRun, "allow-dry-run", allowDryRunDefault,
+	flag.BoolVar(&opts.allowDryRun, "allow-dry-run", allowDryRunDefault,
 		"Allow server-side dry-run requests (e.g. kubectl diff / flux diff) with warnings instead of denying (default false)")
+	flag.DurationVar(&opts.shutdownDelay, "shutdown-delay", shutdownDelayDefault,
+		"Grace period after SIGTERM during which /readyz reports unready before stopping the manager (allows endpoints to drain)")
 
-	leaderElectionOptions.BindFlags(flag.CommandLine)
-	loggerOptions.BindFlags(flag.CommandLine)
+	opts.leaderElectionOptions.BindFlags(flag.CommandLine)
+	opts.loggerOptions.BindFlags(flag.CommandLine)
 
 	// pflag prints a deprecation warning whenever the alias is used and hides
 	// it from --help; the precedence logic below still honours it.
@@ -170,66 +190,97 @@ func main() {
 
 	flag.Parse()
 
-	log := logger.NewLogger(loggerOptions)
+	// An explicit --vwc-resync-interval wins over the deprecated alias.
+	if flag.CommandLine.Changed("discovery-interval") && !flag.CommandLine.Changed("vwc-resync-interval") {
+		opts.vwcResyncInterval = opts.discoveryInterval
+	}
+
+	return opts, nil
+}
+
+func validateOptions(opts *webhookOptions) (admissionregistrationv1.FailurePolicyType, error) {
+	if opts.namespaceLabelValue != "" && opts.namespaceLabel == "" {
+		return "", errors.New("namespace-label-value requires namespace-label to be set")
+	}
+	vwcFailurePolicy, err := parseFailurePolicy(opts.failurePolicy)
+	if err != nil {
+		return "", fmt.Errorf("invalid --failure-policy: %w", err)
+	}
+	if opts.webhookTimeout < 1 || opts.webhookTimeout > 30 {
+		return "", fmt.Errorf("invalid --webhook-timeout: must be between 1 and 30 seconds, got %d", opts.webhookTimeout)
+	}
+	if opts.vwcResyncInterval <= 0 {
+		return "", fmt.Errorf("invalid --vwc-resync-interval: must be positive, got %s", opts.vwcResyncInterval)
+	}
+	if opts.namespaceFetchTimeout <= 0 {
+		return "", fmt.Errorf("invalid --namespace-fetch-timeout: must be positive, got %s", opts.namespaceFetchTimeout)
+	}
+	if opts.webhookServicePort < 1 || opts.webhookServicePort > 65535 {
+		return "", fmt.Errorf("invalid --webhook-service-port: must be between 1 and 65535, got %d", opts.webhookServicePort)
+	}
+	if strings.TrimSpace(opts.webhookServiceName) == "" {
+		return "", errors.New("invalid --webhook-service-name: must be non-empty")
+	}
+	if opts.shutdownDelay < 0 {
+		return "", fmt.Errorf("invalid --shutdown-delay: must be non-negative, got %s", opts.shutdownDelay)
+	}
+	return vwcFailurePolicy, nil
+}
+
+// buildEffectiveExcludedNamespaces constructs the excluded-namespace list for
+// both the in-handler guard and VWC selector: built-ins, webhookNamespace,
+// fluxNamespace (when distinct), then deduplicated operator extras in order.
+func buildEffectiveExcludedNamespaces(webhookNamespace, fluxNamespace string, extras []string) []string {
+	mergedExtras := extras
+	if fluxNamespace != "" && fluxNamespace != webhookNamespace {
+		mergedExtras = append([]string{fluxNamespace}, extras...)
+	}
+	return config.BuildExcludedNamespaces(webhookNamespace, mergedExtras)
+}
+
+func main() {
+	opts, err := parseOptions()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	if opts.showVersion {
+		fmt.Printf("flux-drift-webhook %s (%s)\n", version, commit)
+		return
+	}
+
+	log := logger.NewLogger(opts.loggerOptions)
 	logger.SetLogger(log)
 
-	// The webhook rules are static since GVK discovery was replaced by a
-	// wildcard rule plus CEL matchConditions, so the interval now only paces
-	// re-applies. The old flag keeps working to avoid breaking deployments —
-	// but an explicit --vwc-resync-interval wins over the alias: during a
-	// migration both flags coexist, and the alias silently overriding the new
-	// flag inverted the env-var precedence (where VWC_RESYNC_INTERVAL wins).
-	if flag.CommandLine.Changed("discovery-interval") && !flag.CommandLine.Changed("vwc-resync-interval") {
-		vwcResyncInterval = discoveryInterval
-	}
-
-	if namespaceLabelValue != "" && namespaceLabel == "" {
-		log.Error(nil, "namespace-label-value requires namespace-label to be set")
-		os.Exit(1)
-	}
-
-	// Fail fast on invalid VWC knobs: the apiserver would reject the SSA apply
-	// at runtime, which with failurePolicy Ignore degrades to silent fail-open.
-	vwcFailurePolicy, err := parseFailurePolicy(failurePolicy)
+	// Fail fast on invalid VWC/runtime knobs: the apiserver would reject the SSA
+	// apply at runtime, which with failurePolicy Ignore degrades to silent fail-open.
+	vwcFailurePolicy, err := validateOptions(&opts)
 	if err != nil {
-		log.Error(err, "invalid --failure-policy")
+		log.Error(err, "invalid configuration")
 		os.Exit(1)
 	}
-	if webhookTimeout < 1 || webhookTimeout > 30 {
-		log.Error(nil, "invalid --webhook-timeout: must be between 1 and 30 seconds", "value", webhookTimeout)
-		os.Exit(1)
-	}
-	if vwcResyncInterval <= 0 {
-		log.Error(nil, "invalid --vwc-resync-interval: must be positive", "value", vwcResyncInterval)
-		os.Exit(1)
-	}
-	if namespaceFetchTimeout <= 0 {
-		log.Error(nil, "invalid --namespace-fetch-timeout: must be positive", "value", namespaceFetchTimeout)
-		os.Exit(1)
-	}
-	if webhookServicePort < 1 || webhookServicePort > 65535 {
-		log.Error(nil, "invalid --webhook-service-port: must be between 1 and 65535", "value", webhookServicePort)
-		os.Exit(1)
-	}
-	if strings.TrimSpace(webhookServiceName) == "" {
-		log.Error(nil, "invalid --webhook-service-name: must be non-empty")
-		os.Exit(1)
-	}
+
+	effectiveWebhookNamespace := cmp.Or(opts.webhookNamespace, opts.fluxNamespace)
 
 	log.Info("starting flux-drift-webhook",
-		"auditOnly", auditOnly,
-		"fluxNamespace", fluxNamespace,
-		"vwcResyncInterval", vwcResyncInterval,
+		"version", version,
+		"commit", commit,
+		"auditOnly", opts.auditOnly,
+		"fluxNamespace", opts.fluxNamespace,
+		"webhookNamespace", effectiveWebhookNamespace,
+		"vwcResyncInterval", opts.vwcResyncInterval,
+		"shutdownDelay", opts.shutdownDelay,
 	)
 
 	restConfig := ctrl.GetConfigOrDie()
-	restConfig.QPS = kubeAPIQPS
-	restConfig.Burst = kubeAPIBurst
+	restConfig.QPS = opts.kubeAPIQPS
+	restConfig.Burst = opts.kubeAPIBurst
 
 	metricsOptions := metricsserver.Options{
-		BindAddress: metricsAddr,
+		BindAddress: opts.metricsAddr,
 	}
-	if enablePprof {
+	if opts.enablePprof {
 		metricsOptions.ExtraHandlers = pprof.GetHandlers()
 	}
 
@@ -241,7 +292,7 @@ func main() {
 	// is a built-in GA group always present on Kubernetes 1.30+.
 	cacheOpts.ByObject = map[client.Object]cache.ByObject{
 		&admissionregistrationv1.ValidatingWebhookConfiguration{}: {
-			Field: fields.OneTermEqualSelector("metadata.name", webhookName),
+			Field: fields.OneTermEqualSelector("metadata.name", opts.webhookName),
 		},
 	}
 
@@ -257,19 +308,19 @@ func main() {
 		// webhookhandler.CacheOptions and the "Resource sizing" README section.
 		Cache:                  cacheOpts,
 		Metrics:                metricsOptions,
-		HealthProbeBindAddress: healthAddr,
+		HealthProbeBindAddress: opts.healthAddr,
 		WebhookServer: webhook.NewServer(webhook.Options{
-			Port:    webhookPort,
-			CertDir: certDir,
+			Port:    opts.webhookPort,
+			CertDir: opts.certDir,
 			TLSOpts: []func(*tls.Config){configureWebhookTLS},
 		}),
-		LeaderElection:                leaderElectionOptions.Enable,
+		LeaderElection:                opts.leaderElectionOptions.Enable,
 		LeaderElectionID:              "flux-drift-webhook-leader",
-		LeaderElectionNamespace:       fluxNamespace,
-		LeaderElectionReleaseOnCancel: leaderElectionOptions.ReleaseOnCancel,
-		LeaseDuration:                 &leaderElectionOptions.LeaseDuration,
-		RenewDeadline:                 &leaderElectionOptions.RenewDeadline,
-		RetryPeriod:                   &leaderElectionOptions.RetryPeriod,
+		LeaderElectionNamespace:       effectiveWebhookNamespace,
+		LeaderElectionReleaseOnCancel: opts.leaderElectionOptions.ReleaseOnCancel,
+		LeaseDuration:                 &opts.leaderElectionOptions.LeaseDuration,
+		RenewDeadline:                 &opts.leaderElectionOptions.RenewDeadline,
+		RetryPeriod:                   &opts.leaderElectionOptions.RetryPeriod,
 	})
 	if err != nil {
 		log.Error(err, "unable to create manager")
@@ -278,35 +329,35 @@ func main() {
 
 	m := metrics.NewMetrics()
 
-	effectiveSystemSAs, err := mergeSystemControllerSAs(systemControllerSAs)
+	effectiveSystemSAs, err := mergeSystemControllerSAs(opts.systemControllerSAs)
 	if err != nil {
 		log.Error(err, "invalid --system-controller-sas")
 		os.Exit(1)
 	}
 
-	reconcilerFallbackSAs := splitCSV(defaultReconcilerSA)
+	reconcilerFallbackSAs := splitCSV(opts.defaultReconcilerSA)
 	if reconcilerFallbackSAs == nil {
 		// Pass a non-nil empty slice so an explicit --default-reconciler-sa=""
 		// disables fallback instead of triggering the handler's nil-default.
 		reconcilerFallbackSAs = []string{}
 	}
 
-	extraExcluded := splitCSV(extraExcludedNamespaces)
-	effectiveExcludedNamespaces := config.BuildExcludedNamespaces(fluxNamespace, extraExcluded)
+	extraExcluded := splitCSV(opts.extraExcludedNamespaces)
+	effectiveExcludedNamespaces := buildEffectiveExcludedNamespaces(effectiveWebhookNamespace, opts.fluxNamespace, extraExcluded)
 
 	handler := &webhookhandler.DriftPreventionHandler{
 		Log:                   log.WithName("webhook"),
-		FluxNamespace:         fluxNamespace,
-		AuditOnly:             auditOnly,
+		FluxNamespace:         opts.fluxNamespace,
+		AuditOnly:             opts.auditOnly,
 		Metrics:               m,
-		NamespaceLabel:        namespaceLabel,
-		NamespaceLabelValue:   namespaceLabelValue,
-		NamespaceFetchTimeout: namespaceFetchTimeout,
+		NamespaceLabel:        opts.namespaceLabel,
+		NamespaceLabelValue:   opts.namespaceLabelValue,
+		NamespaceFetchTimeout: opts.namespaceFetchTimeout,
 		Client:                mgr.GetClient(),
 		SystemControllerSAs:   effectiveSystemSAs,
 		ReconcilerFallbackSAs: reconcilerFallbackSAs,
 		ExcludedNamespaces:    effectiveExcludedNamespaces,
-		AllowDryRun:           allowDryRun,
+		AllowDryRun:           opts.allowDryRun,
 	}
 
 	mgr.GetWebhookServer().Register(config.WebhookPath, &webhook.Admission{Handler: handler})
@@ -324,15 +375,16 @@ func main() {
 		Client:                  mgr.GetClient(),
 		Metrics:                 m,
 		EventRecorder:           eventRecorder,
-		WebhookName:             webhookName,
-		WebhookNamespace:        fluxNamespace,
-		WebhookService:          webhookServiceName,
-		WebhookServicePort:      webhookServicePort,
+		WebhookName:             opts.webhookName,
+		WebhookNamespace:        effectiveWebhookNamespace,
+		FluxNamespace:           opts.fluxNamespace,
+		WebhookService:          opts.webhookServiceName,
+		WebhookServicePort:      opts.webhookServicePort,
 		WebhookPath:             config.WebhookPath,
-		CertManagerInjectCAFrom: certManagerInjectCAFrom,
-		ResyncInterval:          vwcResyncInterval,
+		CertManagerInjectCAFrom: opts.certManagerInjectCAFrom,
+		ResyncInterval:          opts.vwcResyncInterval,
 		FailurePolicy:           vwcFailurePolicy,
-		TimeoutSeconds:          webhookTimeout,
+		TimeoutSeconds:          opts.webhookTimeout,
 		ExtraExcludedNamespaces: extraExcluded,
 	}).SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to setup webhook config controller")
@@ -341,13 +393,38 @@ func main() {
 
 	probes.SetupChecks(mgr, log)
 
+	gate, err := registerReadinessGates(mgr)
+	if err != nil {
+		log.Error(err, "unable to register readiness checks")
+		os.Exit(1)
+	}
+
+	sigCtx := ctrl.SetupSignalHandler()
+	warmInformerCaches(sigCtx, mgr, log)
+
+	mgrCtx, stopDrain := newDrainingContext(sigCtx, opts.shutdownDelay, gate, log)
+	defer stopDrain()
+
+	log.Info("starting manager")
+	if err := mgr.Start(mgrCtx); err != nil {
+		log.Error(err, "manager exited with error")
+		os.Exit(1)
+	}
+
+	log.Info("shutdown complete")
+}
+
+// registerReadinessGates attaches the three custom readyz checks:
+//  1. webhook-server: green once the TLS listener is bound.
+//  2. cache-sync: green once the informer caches have completed initial sync.
+//  3. shutting-down: flips red immediately on SIGTERM while in-flight traffic drains.
+func registerReadinessGates(mgr ctrl.Manager) (*shutdownGate, error) {
 	// Gate readiness on the webhook server actually serving: probes.SetupChecks
 	// only registers ping checks, so without this the pod reports Ready before
 	// the TLS listener is bound and the Service could route requests into a
 	// connection refused (failurePolicy Ignore would silently allow them).
 	if err := mgr.AddReadyzCheck("webhook-server", mgr.GetWebhookServer().StartedChecker()); err != nil {
-		log.Error(err, "unable to register webhook server readiness check")
-		os.Exit(1)
+		return nil, fmt.Errorf("register webhook-server check: %w", err)
 	}
 
 	// Gate readiness on the informer caches too. controller-runtime deliberately
@@ -355,28 +432,70 @@ func main() {
 	// manager/internal.go), so the TLS listener is up — and StartedChecker green —
 	// while every cache-backed lookup still fails. Those lookups are fail-closed,
 	// so without this the pod takes admission traffic during its cold start and
-	// denies legitimate requests: namespace-terminating cascades, CREATEs whose
-	// owner inventory cannot be read, and tenant reconcilers whose service account
-	// cannot be resolved.
+	// denies legitimate requests.
 	synced := &cachesSynced{ch: make(chan struct{})}
 	if err := mgr.Add(synced); err != nil {
-		log.Error(err, "unable to register cache sync runnable")
-		os.Exit(1)
+		return nil, fmt.Errorf("register cache-sync runnable: %w", err)
 	}
 	if err := mgr.AddReadyzCheck("cache-sync", synced.Check); err != nil {
-		log.Error(err, "unable to register cache sync readiness check")
-		os.Exit(1)
+		return nil, fmt.Errorf("register cache-sync check: %w", err)
 	}
 
-	warmInformerCaches(mgr, log)
-
-	log.Info("starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
-		log.Error(err, "manager exited with error")
-		os.Exit(1)
+	gate := &shutdownGate{}
+	if err := mgr.AddReadyzCheck("shutting-down", gate.Check); err != nil {
+		return nil, fmt.Errorf("register shutting-down check: %w", err)
 	}
+	return gate, nil
+}
 
-	log.Info("shutdown complete")
+// shutdownGate flips /readyz unready on SIGTERM so kube-proxy / EndpointSlices
+// remove the pod from Service routing before the TLS listener shuts down.
+type shutdownGate struct {
+	draining atomic.Bool
+}
+
+// BeginDrain marks the pod as draining so Check immediately fails readiness.
+func (g *shutdownGate) BeginDrain() {
+	g.draining.Store(true)
+}
+
+// Check is the readyz checker backed by the draining flag.
+func (g *shutdownGate) Check(_ *http.Request) error {
+	if g.draining.Load() {
+		return errors.New("webhook is shutting down")
+	}
+	return nil
+}
+
+// newDrainingContext derives a context for mgr.Start that delays cancellation
+// by delay after parent is cancelled (SIGTERM/SIGINT). On parent cancellation,
+// gate is flipped unready immediately so the pod is removed from Service
+// endpoints while the TLS listener keeps serving in-flight/in-transit requests.
+// Call the returned stop function after mgr.Start returns to release the
+// watcher goroutine if the manager exits early.
+func newDrainingContext(parent context.Context, delay time.Duration, gate *shutdownGate, log logr.Logger) (context.Context, func()) {
+	mgrCtx, cancelMgr := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer cancelMgr()
+		select {
+		case <-parent.Done():
+			gate.BeginDrain()
+			if delay > 0 {
+				log.Info("shutdown signal received; marked unready and draining", "shutdownDelay", delay)
+				timer := time.NewTimer(delay)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-done:
+				}
+			}
+		case <-done:
+		}
+	}()
+	return mgrCtx, func() {
+		close(done)
+	}
 }
 
 // cachesSynced reports whether the manager's informer caches have completed
@@ -422,13 +541,13 @@ func (c *cachesSynced) Check(_ *http.Request) error {
 // kustomize-controller but not helm-controller — is skipped with a warning
 // rather than being fatal. The handler already tolerates an unreadable owner,
 // and refusing to start would make the webhook unusable on such clusters.
-func warmInformerCaches(mgr ctrl.Manager, log logr.Logger) {
+func warmInformerCaches(ctx context.Context, mgr ctrl.Manager, log logr.Logger) {
 	for _, obj := range webhookhandler.CachedObjectTypes() {
 		name := fmt.Sprintf("%T", obj)
 		if gvk, err := apiutil.GVKForObject(obj, mgr.GetScheme()); err == nil {
 			name = gvk.String()
 		}
-		if _, err := mgr.GetCache().GetInformer(context.Background(), obj); err != nil {
+		if _, err := mgr.GetCache().GetInformer(ctx, obj); err != nil {
 			log.Info("skipping informer pre-warm; this type is not cached, so the checks "+
 				"that read it stay fail-closed until its first use syncs it",
 				"type", name, "error", err.Error())

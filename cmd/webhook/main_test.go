@@ -19,9 +19,11 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/pmialon/flux-drift-webhook/internal/config"
@@ -338,5 +340,131 @@ func TestGetEnvInt32(t *testing.T) {
 				t.Errorf("getEnvInt32() = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestShutdownGateAndDrainingContext(t *testing.T) {
+	t.Run("delays cancellation while marking readyz unready immediately", func(t *testing.T) {
+		gate := &shutdownGate{}
+		if err := gate.Check(nil); err != nil {
+			t.Fatalf("Check() before shutdown = %v, want nil", err)
+		}
+
+		parent, cancelParent := context.WithCancel(context.Background())
+		const delay = 40 * time.Millisecond
+		mgrCtx, stop := newDrainingContext(parent, delay, gate, logr.Discard())
+		defer stop()
+
+		start := time.Now()
+		cancelParent()
+
+		// Wait briefly for the watcher goroutine to react to parent cancellation.
+		deadline := time.After(time.Second)
+		for gate.Check(nil) == nil {
+			select {
+			case <-deadline:
+				t.Fatal("shutdownGate.Check() never became unready after parent cancel")
+			default:
+				time.Sleep(time.Millisecond)
+			}
+		}
+
+		// mgrCtx must remain active during the drain delay and cancel after it.
+		select {
+		case <-mgrCtx.Done():
+			if elapsed := time.Since(start); elapsed < delay/2 {
+				t.Fatalf("mgrCtx cancelled too early after %v (delay=%v)", elapsed, delay)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("mgrCtx was never cancelled after drain delay")
+		}
+	})
+
+	t.Run("zero delay cancels immediately", func(t *testing.T) {
+		gate := &shutdownGate{}
+		parent, cancelParent := context.WithCancel(context.Background())
+		mgrCtx, stop := newDrainingContext(parent, 0, gate, logr.Discard())
+		defer stop()
+
+		cancelParent()
+		select {
+		case <-mgrCtx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("mgrCtx was not cancelled immediately with delay=0")
+		}
+		if err := gate.Check(nil); err == nil {
+			t.Error("expected shutdownGate.Check() to return an error after shutdown")
+		}
+	})
+
+	t.Run("early stop cancels derived context cleanly", func(t *testing.T) {
+		gate := &shutdownGate{}
+		parent, cancelParent := context.WithCancel(context.Background())
+		defer cancelParent()
+
+		mgrCtx, stop := newDrainingContext(parent, time.Minute, gate, logr.Discard())
+		stop()
+		select {
+		case <-mgrCtx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("mgrCtx was not cancelled after early stop()")
+		}
+	})
+}
+
+func TestValidateOptions(t *testing.T) {
+	baseOpts := func() webhookOptions {
+		return webhookOptions{
+			failurePolicy:         "Ignore",
+			webhookTimeout:        3,
+			vwcResyncInterval:     5 * time.Minute,
+			namespaceFetchTimeout: 2 * time.Second,
+			webhookServiceName:    "flux-drift-webhook",
+			webhookServicePort:    443,
+			shutdownDelay:         3 * time.Second,
+		}
+	}
+
+	t.Run("valid defaults pass", func(t *testing.T) {
+		o := baseOpts()
+		if _, err := validateOptions(&o); err != nil {
+			t.Fatalf("validateOptions() unexpected error = %v", err)
+		}
+	})
+	t.Run("zero shutdown delay allowed", func(t *testing.T) {
+		o := baseOpts()
+		o.shutdownDelay = 0
+		if _, err := validateOptions(&o); err != nil {
+			t.Fatalf("validateOptions() unexpected error = %v", err)
+		}
+	})
+	t.Run("negative shutdown delay rejected", func(t *testing.T) {
+		o := baseOpts()
+		o.shutdownDelay = -time.Second
+		if _, err := validateOptions(&o); err == nil {
+			t.Fatal("expected error for negative shutdown delay")
+		}
+	})
+	t.Run("namespaceLabelValue without namespaceLabel rejected", func(t *testing.T) {
+		o := baseOpts()
+		o.namespaceLabelValue = "enabled"
+		if _, err := validateOptions(&o); err == nil {
+			t.Fatal("expected error when namespaceLabelValue is set without namespaceLabel")
+		}
+	})
+	t.Run("empty service name rejected", func(t *testing.T) {
+		o := baseOpts()
+		o.webhookServiceName = "   "
+		if _, err := validateOptions(&o); err == nil {
+			t.Fatal("expected error for blank webhookServiceName")
+		}
+	})
+}
+
+func TestBuildEffectiveExcludedNamespaces(t *testing.T) {
+	got := buildEffectiveExcludedNamespaces("flux-drift-webhook-system", "flux-system", []string{"ci", "flux-system"})
+	want := []string{"kube-system", "kube-public", "kube-node-lease", "flux-drift-webhook-system", "flux-system", "ci"}
+	if !slices.Equal(got, want) {
+		t.Errorf("buildEffectiveExcludedNamespaces() = %v, want %v", got, want)
 	}
 }

@@ -12,6 +12,7 @@ spec:
         app.kubernetes.io/name: flux-drift-webhook
     spec:
       serviceAccountName: flux-drift-webhook
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         seccompProfile:

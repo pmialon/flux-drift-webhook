@@ -6,21 +6,30 @@ on:
     branches:
       - main
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 env:
   KUBECONFORM_VERSION: v0.8.0
-  # sha256 of kubeconform-linux-amd64.tar.gz at that version — the only
-  # downloaded executable in the pipeline, so its content is pinned too.
+  # sha256 of kubeconform-linux-amd64.tar.gz at that version — downloaded
+  # executables in the pipeline are checksum-pinned.
   KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+  KUSTOMIZE_VERSION: v5.8.3
+  KUSTOMIZE_SHA256: cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61
 
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -33,9 +42,12 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -56,9 +68,12 @@ jobs:
 
   verify-codegen:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -71,9 +86,12 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -84,6 +102,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +113,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -104,9 +125,12 @@ jobs:
 
   manifests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install kubeconform (checksum-verified)
         run: |
           curl -sSLf -o kubeconform.tar.gz \
@@ -123,9 +147,12 @@ jobs:
 
   helm:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install kubeconform (checksum-verified)
         run: |
           curl -sSLf -o kubeconform.tar.gz \
@@ -135,8 +162,25 @@ jobs:
           sudo install -m 0755 kubeconform /usr/local/bin/kubeconform
       - name: Lint and render chart
         run: |
-          helm lint charts/flux-drift-webhook
+          helm lint charts/flux-drift-webhook -n flux-system
+          helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/dev-values.yaml
+          helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/prod-values.yaml
           helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system \
+            | kubeconform -strict -ignore-missing-schemas -summary
+          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system \
+            -f charts/flux-drift-webhook/ci/dev-values.yaml \
+            | kubeconform -strict -ignore-missing-schemas -summary
+          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system \
+            -f charts/flux-drift-webhook/ci/prod-values.yaml \
+            | kubeconform -strict -ignore-missing-schemas -summary
+          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system \
+            --set certManager.enabled=false \
+            --set tls.secretName=byo-webhook-tls \
+            --set tls.caBundle=dGVzdC1jYQ== \
+            | kubeconform -strict -ignore-missing-schemas -summary
+          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-drift-webhook-system \
+            --set config.fluxNamespace=flux-system \
+            --set networkPolicy.egress.enabled=true \
             | kubeconform -strict -ignore-missing-schemas -summary
 
   # The only suite that proves the webhook actually BLOCKS: unit tests run
@@ -152,6 +196,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -161,12 +207,15 @@ jobs:
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           install_only: true
-      - name: Install kustomize if missing
+      - name: Install kustomize (checksum-verified) if missing
         run: |
           if ! command -v kustomize >/dev/null 2>&1; then
-            curl -sSLf "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.3/kustomize_v5.8.3_linux_amd64.tar.gz" \
-              | tar -xz kustomize
+            curl -sSLf -o kustomize.tar.gz \
+              "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+            echo "${KUSTOMIZE_SHA256}  kustomize.tar.gz" | sha256sum -c -
+            tar -xzf kustomize.tar.gz kustomize
             sudo install -m 0755 kustomize /usr/local/bin/kustomize
+            rm -f kustomize.tar.gz kustomize
           fi
           kustomize version
       - name: E2E tests (kind, audit + enforce)
@@ -174,9 +223,12 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Setup Docker Buildx
@@ -188,3 +240,8 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           push: false
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

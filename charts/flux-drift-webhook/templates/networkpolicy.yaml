@@ -12,6 +12,9 @@ spec:
       {{- include "flux-drift-webhook.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Ingress
+    {{- if .Values.networkPolicy.egress.enabled }}
+    - Egress
+    {{- end }}
   ingress:
     # Allow the API server to reach the webhook port (admission requests).
     - ports:
@@ -36,4 +39,12 @@ spec:
     - ports:
         - port: {{ .Values.ports.health }}
           protocol: TCP
+  {{- if .Values.networkPolicy.egress.enabled }}
+  {{- if .Values.networkPolicy.egress.rules }}
+  egress:
+    {{- toYaml .Values.networkPolicy.egress.rules | nindent 4 }}
+  {{- else }}
+  egress: []
+  {{- end }}
+  {{- end }}
 {{- end }}

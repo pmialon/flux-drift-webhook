@@ -97,59 +97,64 @@ func TestReconcile_Success(t *testing.T) {
 			t.Errorf("unexpected webhook entry name %q", wh.Name)
 			continue
 		}
-		// One wildcard rule replaces what used to be a rule per discovered
-		// GroupVersion, with the exclusions carried by CEL matchConditions.
-		if len(wh.Rules) != 1 {
-			t.Errorf("entry %s: expected the single wildcard rule, got %d", wh.Name, len(wh.Rules))
-		} else if wh.Rules[0].APIGroups[0] != "*" {
-			t.Errorf("entry %s: rule APIGroups = %v, want [*]", wh.Name, wh.Rules[0].APIGroups)
+		assertWebhookEntry(t, wh, labelKey)
+	}
+}
+
+func assertWebhookEntry(t *testing.T, wh admissionregistrationv1.ValidatingWebhook, labelKey string) {
+	t.Helper()
+	// One wildcard rule replaces what used to be a rule per discovered
+	// GroupVersion, with the exclusions carried by CEL matchConditions.
+	if len(wh.Rules) != 1 {
+		t.Errorf("entry %s: expected the single wildcard rule, got %d", wh.Name, len(wh.Rules))
+	} else if wh.Rules[0].APIGroups[0] != "*" {
+		t.Errorf("entry %s: rule APIGroups = %v, want [*]", wh.Name, wh.Rules[0].APIGroups)
+	}
+	if len(wh.MatchConditions) != len(config.ExcludedGroups()) {
+		t.Errorf("entry %s: expected %d match conditions, got %d",
+			wh.Name, len(config.ExcludedGroups()), len(wh.MatchConditions))
+	}
+	// The safety-critical fields must be part of the apply: a VWC recreated
+	// from scratch after an out-of-band delete would otherwise get the
+	// apiserver defaults (failurePolicy Fail, timeout 10s, no
+	// namespaceSelector) and, with no caBundle, fail closed cluster-wide.
+	if wh.FailurePolicy == nil || *wh.FailurePolicy != admissionregistrationv1.Ignore {
+		t.Errorf("entry %s: FailurePolicy = %v, want Ignore", wh.Name, wh.FailurePolicy)
+	}
+	if wh.TimeoutSeconds == nil || *wh.TimeoutSeconds != 3 {
+		t.Errorf("entry %s: TimeoutSeconds = %v, want 3", wh.Name, wh.TimeoutSeconds)
+	}
+	if wh.MatchPolicy == nil || *wh.MatchPolicy != admissionregistrationv1.Equivalent {
+		t.Errorf("entry %s: MatchPolicy = %v, want Equivalent", wh.Name, wh.MatchPolicy)
+	}
+	if wh.NamespaceSelector == nil || len(wh.NamespaceSelector.MatchExpressions) != 1 {
+		t.Errorf("entry %s: expected a namespaceSelector with 1 matchExpression", wh.Name)
+	} else {
+		nsExpr := wh.NamespaceSelector.MatchExpressions[0]
+		if nsExpr.Key != "kubernetes.io/metadata.name" || nsExpr.Operator != metav1.LabelSelectorOpNotIn {
+			t.Errorf("entry %s: namespaceSelector = %s %s, want NotIn on kubernetes.io/metadata.name",
+				wh.Name, nsExpr.Key, nsExpr.Operator)
 		}
-		if len(wh.MatchConditions) != len(config.ExcludedGroups()) {
-			t.Errorf("entry %s: expected %d match conditions, got %d",
-				wh.Name, len(config.ExcludedGroups()), len(wh.MatchConditions))
-		}
-		// The safety-critical fields must be part of the apply: a VWC recreated
-		// from scratch after an out-of-band delete would otherwise get the
-		// apiserver defaults (failurePolicy Fail, timeout 10s, no
-		// namespaceSelector) and, with no caBundle, fail closed cluster-wide.
-		if wh.FailurePolicy == nil || *wh.FailurePolicy != admissionregistrationv1.Ignore {
-			t.Errorf("entry %s: FailurePolicy = %v, want Ignore", wh.Name, wh.FailurePolicy)
-		}
-		if wh.TimeoutSeconds == nil || *wh.TimeoutSeconds != 3 {
-			t.Errorf("entry %s: TimeoutSeconds = %v, want 3", wh.Name, wh.TimeoutSeconds)
-		}
-		if wh.MatchPolicy == nil || *wh.MatchPolicy != admissionregistrationv1.Equivalent {
-			t.Errorf("entry %s: MatchPolicy = %v, want Equivalent", wh.Name, wh.MatchPolicy)
-		}
-		if wh.NamespaceSelector == nil || len(wh.NamespaceSelector.MatchExpressions) != 1 {
-			t.Errorf("entry %s: expected a namespaceSelector with 1 matchExpression", wh.Name)
+		// Order matters: the values list is atomic under SSA, so it must
+		// mirror the deployed manifests exactly or the two appliers churn.
+		wantNS := []string{"kube-system", "kube-public", "kube-node-lease", "flux-system"}
+		if len(nsExpr.Values) != len(wantNS) {
+			t.Errorf("entry %s: namespaceSelector values = %v, want %v", wh.Name, nsExpr.Values, wantNS)
 		} else {
-			nsExpr := wh.NamespaceSelector.MatchExpressions[0]
-			if nsExpr.Key != "kubernetes.io/metadata.name" || nsExpr.Operator != metav1.LabelSelectorOpNotIn {
-				t.Errorf("entry %s: namespaceSelector = %s %s, want NotIn on kubernetes.io/metadata.name",
-					wh.Name, nsExpr.Key, nsExpr.Operator)
-			}
-			// Order matters: the values list is atomic under SSA, so it must
-			// mirror the deployed manifests exactly or the two appliers churn.
-			wantNS := []string{"kube-system", "kube-public", "kube-node-lease", "flux-system"}
-			if len(nsExpr.Values) != len(wantNS) {
-				t.Errorf("entry %s: namespaceSelector values = %v, want %v", wh.Name, nsExpr.Values, wantNS)
-			} else {
-				for i, ns := range wantNS {
-					if nsExpr.Values[i] != ns {
-						t.Errorf("entry %s: namespaceSelector values[%d] = %q, want %q", wh.Name, i, nsExpr.Values[i], ns)
-					}
+			for i, ns := range wantNS {
+				if nsExpr.Values[i] != ns {
+					t.Errorf("entry %s: namespaceSelector values[%d] = %q, want %q", wh.Name, i, nsExpr.Values[i], ns)
 				}
 			}
 		}
-		if wh.ObjectSelector == nil || len(wh.ObjectSelector.MatchExpressions) != 1 {
-			t.Errorf("entry %s: expected an objectSelector with 1 matchExpression", wh.Name)
-			continue
-		}
-		expr := wh.ObjectSelector.MatchExpressions[0]
-		if expr.Key != labelKey || expr.Operator != metav1.LabelSelectorOpExists {
-			t.Errorf("entry %s: expected Exists selector on %s, got %s %s", wh.Name, labelKey, expr.Key, expr.Operator)
-		}
+	}
+	if wh.ObjectSelector == nil || len(wh.ObjectSelector.MatchExpressions) != 1 {
+		t.Errorf("entry %s: expected an objectSelector with 1 matchExpression", wh.Name)
+		return
+	}
+	expr := wh.ObjectSelector.MatchExpressions[0]
+	if expr.Key != labelKey || expr.Operator != metav1.LabelSelectorOpExists {
+		t.Errorf("entry %s: expected Exists selector on %s, got %s %s", wh.Name, labelKey, expr.Key, expr.Operator)
 	}
 }
 
@@ -266,25 +271,34 @@ func TestExcludedNamespaces(t *testing.T) {
 	tests := []struct {
 		name      string
 		namespace string
+		fluxNS    string
 		extras    []string
 		want      []string
 	}{
-		{"flux-system appended", "flux-system", nil,
+		{"flux-system appended", "flux-system", "", nil,
 			[]string{"kube-system", "kube-public", "kube-node-lease", "flux-system"}},
-		{"custom namespace appended", "webhook-system", nil,
+		{"custom namespace appended", "webhook-system", "", nil,
 			[]string{"kube-system", "kube-public", "kube-node-lease", "webhook-system"}},
-		{"control-plane namespace not duplicated", "kube-system", nil,
+		{"dedicated webhook namespace excludes distinct flux namespace", "webhook-system", "flux-system", []string{"ci"},
+			[]string{"kube-system", "kube-public", "kube-node-lease", "webhook-system", "flux-system", "ci"}},
+		{"same webhook and flux namespace not duplicated", "flux-system", "flux-system", []string{"ci"},
+			[]string{"kube-system", "kube-public", "kube-node-lease", "flux-system", "ci"}},
+		{"control-plane namespace not duplicated", "kube-system", "", nil,
 			[]string{"kube-system", "kube-public", "kube-node-lease"}},
-		{"empty namespace ignored", "", nil,
+		{"empty namespace ignored", "", "", nil,
 			[]string{"kube-system", "kube-public", "kube-node-lease"}},
-		{"extras appended in order after the built-ins", "flux-system", []string{"ci", "preview"},
+		{"extras appended in order after the built-ins", "flux-system", "", []string{"ci", "preview"},
 			[]string{"kube-system", "kube-public", "kube-node-lease", "flux-system", "ci", "preview"}},
-		{"extras deduplicated against built-ins and themselves", "flux-system", []string{"flux-system", "ci", "", "ci"},
+		{"extras deduplicated against built-ins and themselves", "flux-system", "", []string{"flux-system", "ci", "", "ci"},
 			[]string{"kube-system", "kube-public", "kube-node-lease", "flux-system", "ci"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := &WebhookConfigReconciler{WebhookNamespace: tt.namespace, ExtraExcludedNamespaces: tt.extras}
+			r := &WebhookConfigReconciler{
+				WebhookNamespace:        tt.namespace,
+				FluxNamespace:           tt.fluxNS,
+				ExtraExcludedNamespaces: tt.extras,
+			}
 			got := r.excludedNamespaces()
 			if len(got) != len(tt.want) {
 				t.Fatalf("excludedNamespaces() = %v, want %v", got, tt.want)

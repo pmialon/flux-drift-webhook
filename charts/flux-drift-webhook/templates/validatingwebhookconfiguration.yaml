@@ -5,7 +5,9 @@
 applies (excludedNamespaces() dedups extras against the built-ins and
 themselves; the selector is atomic under SSA, so any difference makes the two
 appliers churn forever). Same algorithm here. */ -}}
+{{- $fluxNS := default "flux-system" .Values.config.fluxNamespace -}}
 {{- $excludedNS := list "kube-system" "kube-public" "kube-node-lease" .Release.Namespace -}}
+{{- if not (has $fluxNS $excludedNS) -}}{{- $excludedNS = append $excludedNS $fluxNS -}}{{- end -}}
 {{- range .Values.webhook.extraExcludedNamespaces -}}
 {{- if not (has . $excludedNS) -}}{{- $excludedNS = append $excludedNS . -}}{{- end -}}
 {{- end -}}

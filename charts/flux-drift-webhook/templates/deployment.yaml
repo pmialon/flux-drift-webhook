@@ -1,13 +1,15 @@
-{{- /* --flux-namespace drives three things at once in the binary: the
-leader-election namespace, the VWC clientConfig service namespace, and —
-critically — which namespace's service accounts count as Flux controllers.
-Installing outside the Flux namespace therefore makes the webhook DENY
-kustomize-/helm-controller in enforce mode, halting GitOps reconciliation
-cluster-wide. Fail at render time instead of failing silently at runtime. */ -}}
-{{- $fluxNS := default "flux-system" .Values.config.fluxNamespace -}}
-{{- if ne .Release.Namespace $fluxNS -}}
-{{- fail (printf "install the release in the Flux namespace: release namespace %q != flux namespace %q. Install with -n %s, or — only if Flux itself runs elsewhere — set config.fluxNamespace to the namespace hosting BOTH Flux and this webhook." .Release.Namespace $fluxNS $fluxNS) -}}
+{{- /* --flux-namespace selects which namespace's ServiceAccounts count as
+owning Flux controllers, whereas --webhook-namespace (defaults to
+--flux-namespace) drives leader election and the VWC Service reference.
+Installing outside flux-system without explicitly setting config.fluxNamespace
+is rejected at render time so a forgotten `-n flux-system` cannot deploy a
+webhook that denies Flux controllers in enforce mode. To install in a dedicated
+namespace, set config.fluxNamespace explicitly (e.g.
+--set config.fluxNamespace=flux-system). */ -}}
+{{- if and (ne .Release.Namespace "flux-system") (not .Values.config.fluxNamespace) -}}
+{{- fail (printf "release namespace %q is not \"flux-system\" and config.fluxNamespace is unset: install with -n flux-system, or explicitly set config.fluxNamespace (e.g. --set config.fluxNamespace=flux-system) when deploying into a dedicated namespace." .Release.Namespace) -}}
 {{- end -}}
+{{- $fluxNS := default "flux-system" .Values.config.fluxNamespace -}}
 {{- if and .Values.config.namespaceLabelValue (not .Values.config.namespaceLabel) -}}
 {{- fail "config.namespaceLabelValue requires config.namespaceLabel to be set" -}}
 {{- end -}}
@@ -38,6 +40,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "flux-drift-webhook.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -76,8 +79,11 @@ spec:
             {{- with .Values.config.kubeApiBurst }}
             - --kube-api-burst={{ . }}
             {{- end }}
-            {{- if or .Values.config.fluxNamespace (ne .Release.Namespace "flux-system") }}
-            - --flux-namespace={{ default .Release.Namespace .Values.config.fluxNamespace }}
+            {{- if ne $fluxNS "flux-system" }}
+            - --flux-namespace={{ $fluxNS }}
+            {{- end }}
+            {{- if ne .Release.Namespace $fluxNS }}
+            - --webhook-namespace={{ .Release.Namespace }}
             {{- end }}
             {{- with .Values.config.webhookName }}
             - --webhook-name={{ . }}
@@ -105,6 +111,9 @@ spec:
             {{- end }}
             {{- if .Values.config.allowDryRun }}
             - --allow-dry-run=true
+            {{- end }}
+            {{- with .Values.config.shutdownDelay }}
+            - --shutdown-delay={{ . }}
             {{- end }}
             {{- if ne .Values.webhook.failurePolicy "Ignore" }}
             - --failure-policy={{ .Values.webhook.failurePolicy }}

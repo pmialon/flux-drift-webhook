@@ -10,7 +10,7 @@ Both render the same set of resources.
 
 - Kubernetes >= 1.30 (CEL `matchConditions` are GA from 1.30; `Chart.yaml` declares `kubeVersion: ">=1.30.0-0"`)
 - [cert-manager](https://cert-manager.io) (default TLS path; or bring your own — see below)
-- FluxCD installed in the target namespace (`flux-system`)
+- FluxCD installed in the cluster (`flux-system` by default)
 - Prometheus Operator CRDs, if `podMonitor.enabled=true` or `prometheusRule.enabled=true` (both default)
 
 ## Install
@@ -25,12 +25,23 @@ helm install flux-drift-webhook \
   --namespace flux-system --create-namespace
 ```
 
-> The release **must** run in the Flux namespace (`flux-system` by default): `--flux-namespace`
-> also selects which namespace's service accounts count as Flux controllers, so an install
-> elsewhere would make the webhook deny kustomize-/helm-controller in enforce mode. The chart
-> **refuses to render** when the release namespace differs from `config.fluxNamespace`
-> (default `flux-system`). Custom `service.name` / `fullnameOverride` and `service.port`
-> values are forwarded automatically to `--webhook-service-name` and `--webhook-service-port`.
+### Installing in a dedicated namespace
+
+To isolate the webhook pods, TLS secret, Service, and leader-election Lease into their own
+namespace while trusting Flux controllers in `flux-system`, explicitly set `config.fluxNamespace`:
+
+```sh
+helm install flux-drift-webhook \
+  oci://ghcr.io/pmialon/charts/flux-drift-webhook \
+  --version <x.y.z> \
+  --namespace flux-drift-webhook-system --create-namespace \
+  --set config.fluxNamespace=flux-system
+```
+
+The chart passes `--webhook-namespace=flux-drift-webhook-system` to the controller while keeping
+`--flux-namespace=flux-system`, and excludes both namespaces from the VWC `namespaceSelector` so
+SSA stays aligned. Installing outside `flux-system` **without** explicitly setting
+`config.fluxNamespace` is rejected at render time to prevent accidental wrong-namespace installs.
 
 Audit-only (log without blocking):
 
@@ -64,8 +75,8 @@ podMonitor:
 EOL
 ```
 
-Create a `HelmRelease` to deploy the webhook in the `flux-system` namespace (the chart must run there
-— the controller pins the webhook Service name):
+Create a `HelmRelease` to deploy the webhook in the `flux-system` namespace (or in a dedicated
+namespace with `config.fluxNamespace: flux-system`):
 
 ```sh
 flux create helmrelease flux-drift-webhook \
@@ -78,10 +89,9 @@ flux create helmrelease flux-drift-webhook \
 ```
 
 The range is bounded on purpose. This is a 0.x chart, so a minor bump may carry a breaking change —
-0.2.0 raised the Kubernetes floor to 1.30, 0.3.0 makes the chart refuse rendering outside the Flux
-namespace and rejects unknown values keys — and an open-ended `>=` constraint would have Flux apply
-that automatically. Widen it deliberately when you have read the release notes —
-breaking changes and upgrade steps are tracked in the repository's `CHANGELOG.md`.
+0.2.0 raised the Kubernetes floor to 1.30, 0.3.0 rejected unknown values keys, 0.4.0 hardened
+admission security and RBAC — and an open-ended `>=` constraint would have Flux apply that
+automatically. Widen it deliberately after reading `CHANGELOG.md`.
 
 Flux upgrades the release automatically when a new chart version is published. If an upgrade fails,
 Flux can [roll back](https://fluxcd.io/flux/components/helm/helmreleases/#configuring-failure-remediation)
@@ -111,37 +121,53 @@ generated `HelmRepository`/`HelmRelease` manifests and let Flux reconcile them �
 | `image.repository` | Image repository | `ghcr.io/pmialon/flux-drift-webhook` |
 | `image.tag` | Image tag (defaults to chart `appVersion`) | `""` |
 | `image.digest` | Pin by digest (`sha256:…`); wins over `tag` | `""` |
-| `replicaCount` | Replicas (ignored when `autoscaling.enabled`) | `3` |
-| `config.auditOnly` | Audit-only mode (vs enforce) | `false` |
+| `image.pullPolicy` | Container image pull policy | `IfNotPresent` |
+| `imagePullSecrets` | Image pull secrets (applied to Deployment and `helm test` Pod) | `[]` |
+| `replicaCount` | Replicas (ignored when `autoscaling.enabled=true`) | `3` |
+| `terminationGracePeriodSeconds` | Pod graceful termination period (keep above `config.shutdownDelay`) | `30` |
+| `service.type` / `service.port` / `service.name` | Service type, port (`--webhook-service-port`), and optional name override (`--webhook-service-name`) | `ClusterIP` / `443` / `""` |
+| `ports.webhook` / `ports.metrics` / `ports.health` | Container ports for admission TLS, metrics, and probes | `9443` / `8080` / `8081` |
+| `config.auditOnly` | Audit-only mode (log without blocking) | `false` |
 | `config.logEncoding` | `json` or `console` | `json` |
 | `config.logLevel` | `trace`/`debug`/`info`/`error` (empty = binary default) | `""` |
-| `config.leaderElection.enabled` | Leader election | `true` |
-| `config.kubeApiQps` / `kubeApiBurst` | Client rate limits (empty = binary defaults 50/300) | `""` |
+| `config.fluxNamespace` | Namespace where Flux controllers run; set explicitly when deploying into a dedicated namespace | `""` (`flux-system`) |
+| `config.webhookName` | ValidatingWebhookConfiguration name | `""` (`flux-drift-webhook.fluxcd.io`) |
+| `config.vwcResyncInterval` | VWC re-apply cadence (`--vwc-resync-interval`) | `""` (`5m`) |
+| `config.namespaceLabel` / `config.namespaceLabelValue` | Optional namespace label filter | `""` |
+| `config.namespaceFetchTimeout` | Timeout for cached namespace lookups | `""` (`2s`) |
+| `config.systemControllerSas` | Extra control-plane identities (CSV of `ns:sa` or `system:` usernames) | `""` |
+| `config.defaultReconcilerSa` | Fallback reconciler SA names (CSV) in owner namespace; `""` disables fallback | `"flux-reconciler"` |
+| `config.enablePprof` | Expose `/debug/pprof/*` on the metrics port | `false` |
+| `config.allowDryRun` | Allow server-side dry-run requests with warnings instead of denying | `false` |
+| `config.shutdownDelay` | Graceful drain delay on SIGTERM while `/readyz` is unready (`--shutdown-delay`) | `""` (`3s`) |
+| `config.leaderElection.enabled` | Enable leader election (plus optional `leaseDuration`/`renewDeadline`/`retryPeriod`) | `true` |
+| `config.kubeApiQps` / `config.kubeApiBurst` | Kubernetes API client rate limits (empty = binary defaults 50/300) | `""` |
 | `resources` | Requests/limits (Burstable QoS; no CPU limit on purpose) | requests `25m` / `64Mi`, limit `128Mi` |
-| `runtime.gomaxprocs` / `gomemlimit` | Go runtime tuning (couple to `resources`: GOMEMLIMIT must stay below `resources.limits.memory`) | `"1"` / `"100MiB"` |
-| `autoscaling.enabled` | HPA (CPU-only) | `true` (min 3 / max 9 / 1200% of the 25m request = 300m per pod) |
-| `podDisruptionBudget.enabled` | PDB `minAvailable: 1` | `true` |
-| `webhook.failurePolicy` | VWC failurePolicy: `Ignore` fails open on outage, `Fail` blocks writes while down | `Ignore` |
+| `runtime.gomaxprocs` / `runtime.gomemlimit` | Go runtime tuning (keep `gomemlimit` below `resources.limits.memory`) | `"1"` / `"100MiB"` |
+| `autoscaling.enabled` | CPU-only HPA (`minReplicas`/`maxReplicas`/`targetCPUUtilizationPercentage`) | `true` (3–9 / 1200%) |
+| `podDisruptionBudget.enabled` | PDB (`minAvailable` or `maxUnavailable`, mutually exclusive) | `true` (`minAvailable: 1`) |
+| `webhook.failurePolicy` | VWC `failurePolicy`: `Ignore` (fail-open) or `Fail` (fail-closed) | `Ignore` |
 | `webhook.timeoutSeconds` | Admission timeout (1–30s) | `3` |
-| `webhook.extraExcludedNamespaces` | Extra namespaces excluded from interception (appended to the built-ins) | `[]` |
+| `webhook.extraExcludedNamespaces` | Extra namespaces excluded from interception (appended after built-ins) | `[]` |
 | `priorityClassName` | PriorityClass protecting the pods from eviction | `""` |
-| `topologySpreadConstraints` | Spread constraints (the default anti-affinity already spreads across hosts) | `[]` |
+| `topologySpreadConstraints` | Pod topology spread constraints | `[]` |
+| `networkPolicy.enabled` | NetworkPolicy for webhook, metrics, and health ports | `true` |
+| `networkPolicy.metricsFrom` | Optional ingress peers allowed on the metrics port (health port stays open to kubelet) | `[]` |
+| `networkPolicy.egress.enabled` / `networkPolicy.egress.rules` | Optional Egress policy and rules (disabled by default; empty rules deny all egress when enabled) | `false` / `[]` |
+| `podMonitor.enabled` | Prometheus Operator `PodMonitor` (`interval`, `path`, `additionalLabels`) | `true` |
+| `prometheusRule.enabled` | Alerts for fail-open outage, missing CA bundle, VWC sync errors, owner lookup errors, high latency, deny spikes, ownership conflicts | `true` |
+| `certManager.enabled` | Manage TLS via cert-manager (`issuer` + `certificate` + VWC `--cert-manager-inject-ca-from`) | `true` |
 | `certManager.certificate.duration` / `renewBefore` | Certificate lifetime knobs | cert-manager defaults |
-| `networkPolicy.enabled` | Ingress-only NetworkPolicy on the webhook, metrics and health ports | `true` |
-| `networkPolicy.metricsFrom` | Optional peers allowed on the metrics/health ports (empty = unrestricted) | `[]` |
-| `podMonitor.enabled` | Prometheus Operator PodMonitor | `true` |
-| `prometheusRule.enabled` | Alerts for the silent failure modes (fail-open outage, VWC re-apply errors, deny spikes, ownership conflicts) | `true` |
-| `certManager.enabled` | Manage TLS via cert-manager (self-signed Issuer + Certificate) | `true` |
-| `tls.secretName` / `tls.caBundle` | External TLS secret + CA, required when `certManager.enabled=false` | `""` |
-| `service.name` | Webhook Service name — **pinned** to the controller's expectation | `flux-drift-webhook` |
-| `serviceAccount.create` / `rbac.create` | Create SA / ClusterRole(+Binding) | `true` |
-| `tests.enabled` | Render a `helm test` connectivity probe | `true` |
+| `tls.secretName` / `tls.caBundle` | External TLS secret + base64 CA, required when `certManager.enabled=false` | `""` |
+| `serviceAccount.create` / `rbac.create` | Create ServiceAccount / ClusterRole(+Binding) / leader-election Role(+Binding) | `true` |
+| `extraArgs` / `extraEnv` | Escape-hatch CLI args and env vars for the webhook container | `[]` |
+| `tests.enabled` / `tests.image` | Render a hardened `helm test` TCP connectivity probe | `true` / `docker.io/library/busybox:1.38.0` |
 
-The ClusterRole rules and the ValidatingWebhookConfiguration name
-(`flux-drift-webhook.fluxcd.io`) are fixed — the controller depends on them. The chart ships the
-real webhook `rules` and `matchConditions` (they are static), byte-identical to what the controller
-re-applies via server-side apply: both appliers converge on the same values, so a GitOps tool
-force-applying the chart output cannot wipe the rules the controller owns.
+The ClusterRole rules are fixed (least-privilege, with VWC `update`/`patch` scoped by
+`resourceNames` to the managed VWC and leader-election `leases` scoped by a namespaced Role). The
+chart ships the real webhook `rules` and `matchConditions` (they are static), byte-identical to what
+the controller re-applies via server-side apply: both appliers converge on identical values without
+churn.
 
 ## TLS without cert-manager
 

@@ -1,0 +1,13 @@
+.git
+.github
+bin
+e2e
+charts
+deploy
+hack
+*.md
+coverage*
+.golangci.yml
+.goreleaser.yaml
+Makefile
+LICENSE

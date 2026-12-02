@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Package controller reconciles the ValidatingWebhookConfiguration managed by
+// flux-drift-webhook via server-side apply.
 package controller
 
 import (
@@ -73,6 +75,10 @@ type WebhookConfigReconciler struct {
 	WebhookName string
 	// WebhookNamespace is the namespace of the backing webhook Service.
 	WebhookNamespace string
+	// FluxNamespace is the namespace hosting Flux controllers. When non-empty
+	// and distinct from WebhookNamespace, it is excluded from VWC interception
+	// immediately after WebhookNamespace (before ExtraExcludedNamespaces).
+	FluxNamespace string
 	// WebhookService is the name of the backing webhook Service.
 	WebhookService string
 	// WebhookServicePort is the port on the backing webhook Service. Zero
@@ -220,13 +226,12 @@ func (r *WebhookConfigReconciler) Reconcile(ctx context.Context, _ ctrl.Request)
 // defaults — failurePolicy Fail, timeout 10s, no namespaceSelector — and, with
 // no caBundle, deny every write to every Flux-labelled object cluster-wide.
 //
-// The cert-manager inject-ca-from annotation is deliberately NOT applied: the
-// Certificate name is deployment-specific (the Helm chart derives it from the
-// release fullname, and cert-manager may be absent entirely when a static
-// caBundle is used), so the controller cannot know it reliably. With
-// failurePolicy Ignore applied here, a recreated-without-caBundle VWC is
-// fail-open — the safe degradation — until the manifest is reapplied; the
-// ConfigRecreated Warning event makes that window observable.
+// The cert-manager inject-ca-from annotation is applied only when
+// CertManagerInjectCAFrom is explicitly configured (e.g. via
+// --cert-manager-inject-ca-from); when unset (such as with a static BYO
+// caBundle), failurePolicy Ignore keeps a recreated VWC fail-open until the
+// deployment manifest is reapplied, and the ConfigRecreated Warning event makes
+// that window observable.
 func (r *WebhookConfigReconciler) buildWebhookEntry(
 	name, labelKey string, rules []admissionregistrationv1.RuleWithOperations,
 ) admissionregistrationv1.ValidatingWebhook {
@@ -280,11 +285,16 @@ func (r *WebhookConfigReconciler) buildWebhookEntry(
 
 // excludedNamespaces returns the namespaces the webhook never intercepts: the
 // control-plane namespaces, the webhook's own namespace (self-deadlock
-// avoidance), then any operator-configured extras in their given order. The
-// order mirrors the deployed manifests — the values list is atomic under SSA,
-// so both appliers must produce the exact same value.
+// avoidance), the Flux namespace when distinct from WebhookNamespace, then any
+// operator-configured extras in their given order. The order mirrors the
+// deployed manifests — the values list is atomic under SSA, so both appliers
+// must produce the exact same value.
 func (r *WebhookConfigReconciler) excludedNamespaces() []string {
-	return config.BuildExcludedNamespaces(r.WebhookNamespace, r.ExtraExcludedNamespaces)
+	extras := r.ExtraExcludedNamespaces
+	if r.FluxNamespace != "" && r.FluxNamespace != r.WebhookNamespace {
+		extras = append([]string{r.FluxNamespace}, extras...)
+	}
+	return config.BuildExcludedNamespaces(r.WebhookNamespace, extras)
 }
 
 // matchConditions returns the CEL pre-filters carrying the API-group exclusions,

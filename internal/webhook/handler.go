@@ -14,6 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Package webhook implements the validating admission handler, SSA field diff
+// engine, drift-ignore matcher, identity checks, and cache transforms for
+// flux-drift-webhook.
 package webhook
 
 import (
