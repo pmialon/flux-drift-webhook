@@ -420,10 +420,13 @@ func TestHandle_ParseErrorOldObjectDenied(t *testing.T) {
 	req.OldObject = runtime.RawExtension{Raw: oldRaw}
 	req.UserInfo = authenticationv1.UserInfo{Username: "admin@example.com"}
 
-	resp := handler.Handle(context.Background(), req)
-
-	if resp.Allowed {
-		t.Error("expected denied when old object fails full parse (fail-closed), got allowed=true")
+	// Through Handle, malformed JSON fails metadata extraction first (fail-closed).
+	if got := recordedDecision(t, handler, req); got != ReasonDeniedMetadataError {
+		t.Errorf("Handle decision = %q, want %q", got, ReasonDeniedMetadataError)
+	}
+	// Directly through parseAndDiff, the defence-in-depth guard yields ReasonDeniedParseError.
+	if _, denied := handler.parseAndDiff(req, logr.Discard()); denied == nil || denied.reason != ReasonDeniedParseError {
+		t.Errorf("parseAndDiff(bad old) = %v, want %q", denied, ReasonDeniedParseError)
 	}
 }
 
@@ -447,24 +450,25 @@ func TestHandle_ParseErrorNewObjectDenied(t *testing.T) {
 	req.OldObject = runtime.RawExtension{Raw: oldRaw}
 	req.UserInfo = authenticationv1.UserInfo{Username: "admin@example.com"}
 
-	resp := handler.Handle(context.Background(), req)
-
-	if resp.Allowed {
-		t.Error("expected denied when new object fails full parse (fail-closed), got allowed=true")
+	if got := recordedDecision(t, handler, req); got != ReasonDeniedMetadataError {
+		t.Errorf("Handle decision = %q, want %q", got, ReasonDeniedMetadataError)
+	}
+	if _, denied := handler.parseAndDiff(req, logr.Discard()); denied == nil || denied.reason != ReasonDeniedParseError {
+		t.Errorf("parseAndDiff(bad new) = %v, want %q", denied, ReasonDeniedParseError)
 	}
 }
 
 func TestHandle_ManagedFieldsExtractionErrorDenied(t *testing.T) {
 	handler := newTestHandler()
 
-	// Inject invalid fieldsV1 directly as raw JSON (buildTestJSON would
-	// base64-encode FieldsV1.Raw, losing the corruption).
+	// Valid JSON envelope so metadata extraction succeeds, with structurally
+	// invalid fieldsV1 so FluxManagedFields fails closed with ReasonDeniedManagedFieldsError.
 	rawTemplate := `{
 		"apiVersion":"v1","kind":"Pod",
 		"metadata":{
 			"name":"test-pod","namespace":"default",
 			"labels":{"kustomize.toolkit.fluxcd.io/name":"my-app","kustomize.toolkit.fluxcd.io/namespace":"flux-system"},
-			"managedFields":[{"manager":"kustomize-controller","operation":"Apply","fieldsV1":{invalid}}]
+			"managedFields":[{"manager":"kustomize-controller","operation":"Apply","fieldsV1":{"f:spec":"not-a-map"}}]
 		},
 		"spec":{"template":"%s"}
 	}`
@@ -475,10 +479,8 @@ func TestHandle_ManagedFieldsExtractionErrorDenied(t *testing.T) {
 	req.OldObject = runtime.RawExtension{Raw: oldRaw}
 	req.UserInfo = authenticationv1.UserInfo{Username: "admin@example.com"}
 
-	resp := handler.Handle(context.Background(), req)
-
-	if resp.Allowed {
-		t.Error("expected denied when managedFields extraction fails (fail-closed), got allowed=true")
+	if got := recordedDecision(t, handler, req); got != ReasonDeniedManagedFieldsError {
+		t.Errorf("Handle decision = %q, want %q", got, ReasonDeniedManagedFieldsError)
 	}
 }
 
@@ -2349,5 +2351,172 @@ func TestHandle_DynamicExcludedNamespaces(t *testing.T) {
 				t.Errorf("namespace %q decision = %q, want %q", ns, got, ReasonAllowedNamespaceFilter)
 			}
 		})
+	}
+}
+
+// --- Lot P2: HelmRelease driftDetection.ignore, Operation: Update, DryRun, int64 ---
+
+func newHandlerWithHelmIgnore(t *testing.T, rules ...interface{}) *DriftPreventionHandler {
+	t.Helper()
+	hrGVK := schema.GroupVersionKind{Group: "helm.toolkit.fluxcd.io", Version: "v2", Kind: "HelmRelease"}
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(hrGVK, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(hrGVK.GroupVersion().WithKind("HelmReleaseList"), &unstructured.UnstructuredList{})
+
+	owner := &unstructured.Unstructured{}
+	owner.SetGroupVersionKind(hrGVK)
+	owner.SetNamespace("flux-system")
+	owner.SetName("my-release")
+	if len(rules) > 0 {
+		_ = unstructured.SetNestedSlice(owner.Object, rules, "spec", "driftDetection", "ignore")
+	}
+
+	h := newTestHandler()
+	h.Client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(owner).Build()
+	return h
+}
+
+func TestHandle_UpdateIgnoreHelmDriftDetectionWaived(t *testing.T) {
+	helmMF := []metav1.ManagedFieldsEntry{{
+		Manager:   "helm-controller",
+		Operation: metav1.ManagedFieldsOperationApply,
+		FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+	}}
+	oldRaw := deploymentJSON(fluxHelmLabels, helmMF, "nginx:1.0", 1)
+	newRaw := deploymentJSON(fluxHelmLabels, helmMF, "nginx:1.0", 5)
+
+	t.Run("matching HelmRelease driftDetection.ignore waives replicas conflict", func(t *testing.T) {
+		h := newHandlerWithHelmIgnore(t, ignoreEntry(map[string]interface{}{"kind": "Deployment"}, "/spec/replicas"))
+		if got := recordedDecision(t, h, deploymentUpdateRequest(oldRaw, newRaw)); got != ReasonAllowedDriftIgnoredField {
+			t.Errorf("decision = %q, want %q", got, ReasonAllowedDriftIgnoredField)
+		}
+	})
+
+	t.Run("target mismatch denies", func(t *testing.T) {
+		h := newHandlerWithHelmIgnore(t, ignoreEntry(map[string]interface{}{"kind": "StatefulSet"}, "/spec/replicas"))
+		if got := recordedDecision(t, h, deploymentUpdateRequest(oldRaw, newRaw)); got != ReasonDeniedUpdateFluxManaged {
+			t.Errorf("decision = %q, want %q", got, ReasonDeniedUpdateFluxManaged)
+		}
+	})
+
+	t.Run("malformed target fails closed", func(t *testing.T) {
+		h := newHandlerWithHelmIgnore(t, map[string]interface{}{
+			"paths":  []interface{}{"/spec/replicas"},
+			"target": "not-a-map",
+		})
+		if got := recordedDecision(t, h, deploymentUpdateRequest(oldRaw, newRaw)); got != ReasonDeniedUpdateFluxManaged {
+			t.Errorf("decision = %q, want %q", got, ReasonDeniedUpdateFluxManaged)
+		}
+	})
+}
+
+func TestHandle_UpdateHelmOperationUpdateProtected(t *testing.T) {
+	// Helm 3 client-side upgrades record Operation: Update under helm-controller.
+	helmUpdateMF := []metav1.ManagedFieldsEntry{{
+		Manager:   "helm-controller",
+		Operation: metav1.ManagedFieldsOperationUpdate,
+		FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:template":{}}}`),
+	}}
+	oldRaw := buildTestJSON(fluxHelmLabels, nil, helmUpdateMF, map[string]interface{}{"template": "v1"})
+	newRaw := buildTestJSON(fluxHelmLabels, nil, helmUpdateMF, map[string]interface{}{"template": "v2"})
+	req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "test-pod")
+	req.OldObject = runtime.RawExtension{Raw: oldRaw}
+	req.UserInfo = adminUser()
+
+	if got := recordedDecision(t, newTestHandler(), req); got != ReasonDeniedUpdateFluxManaged {
+		t.Errorf("decision = %q, want %q", got, ReasonDeniedUpdateFluxManaged)
+	}
+}
+
+func TestHandle_DryRunMetricsAndAllowFlag(t *testing.T) {
+	dryRun := true
+	oldRaw := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:1.0", 1)
+	newRaw := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:2.0", 1)
+
+	t.Run("dry-run denied by default without incrementing denials_total", func(t *testing.T) {
+		reg := prometheus.NewRegistry()
+		h := newTestHandler()
+		h.Metrics = metrics.NewMetricsWithRegistry(reg)
+
+		req := deploymentUpdateRequest(oldRaw, newRaw)
+		req.DryRun = &dryRun
+
+		resp := h.Handle(context.Background(), req)
+		if resp.Allowed {
+			t.Fatal("expected dry-run request to be denied when AllowDryRun=false")
+		}
+
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatalf("Gather: %v", err)
+		}
+		for _, mf := range families {
+			if mf.GetName() == "flux_drift_webhook_denials_total" {
+				t.Errorf("expected no denials_total series on dry-run request, got %v", mf.GetMetric())
+			}
+		}
+	})
+
+	t.Run("dry-run allowed with warning when AllowDryRun=true", func(t *testing.T) {
+		h := newTestHandler()
+		h.AllowDryRun = true
+
+		req := deploymentUpdateRequest(oldRaw, newRaw)
+		req.DryRun = &dryRun
+
+		resp := h.Handle(context.Background(), req)
+		if !resp.Allowed {
+			t.Fatalf("expected dry-run request to be allowed when AllowDryRun=true, got denied: %s", resp.Result.Message)
+		}
+		if len(resp.Warnings) == 0 || !strings.Contains(resp.Warnings[0], "DRY-RUN MODE") {
+			t.Errorf("expected DRY-RUN MODE warning, got %v", resp.Warnings)
+		}
+	})
+
+	t.Run("dry-run ownership conflict does not increment ownership_conflicts_total", func(t *testing.T) {
+		reg := prometheus.NewRegistry()
+		h := newTestHandler()
+		h.Metrics = metrics.NewMetricsWithRegistry(reg)
+
+		otherLabels := map[string]string{config.KustomizeLabelName: "other-app", config.KustomizeLabelNamespace: "flux-system"}
+		oldObj := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), nil)
+		newObj := buildTestJSON(otherLabels, nil, fluxKustomizeManagedFields(), nil)
+		req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newObj}, "default", "test-pod")
+		req.OldObject = runtime.RawExtension{Raw: oldObj}
+		req.UserInfo = fluxControllerUserInfo
+		req.DryRun = &dryRun
+
+		resp := h.Handle(context.Background(), req)
+		if resp.Allowed {
+			t.Fatal("expected dry-run ownership conflict to be denied when AllowDryRun=false")
+		}
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatalf("Gather: %v", err)
+		}
+		for _, mf := range families {
+			if mf.GetName() == "flux_drift_webhook_ownership_conflicts_total" {
+				t.Errorf("expected no ownership_conflicts_total on dry-run, got %v", mf.GetMetric())
+			}
+		}
+	})
+}
+
+func TestHandle_UpdateLargeInt64DriftDetected(t *testing.T) {
+	// 9007199254740992 (2^53) and 9007199254740993 (2^53+1) collapse to the same
+	// float64 under encoding/json; sigs.k8s.io/json preserves exact int64 values.
+	rawTmpl := `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"big","namespace":"default",` +
+		`"labels":{"kustomize.toolkit.fluxcd.io/name":"my-app","kustomize.toolkit.fluxcd.io/namespace":"flux-system"},` +
+		`"managedFields":[{"manager":"kustomize-controller","operation":"Apply",` +
+		`"fieldsV1":{"f:spec":{"f:id":{}}}}]},"spec":{"id":%s}}`
+	oldRaw := []byte(fmt.Sprintf(rawTmpl, "9007199254740992"))
+	newRaw := []byte(fmt.Sprintf(rawTmpl, "9007199254740993"))
+
+	req := createAdmissionRequest(admissionv1.Update, runtime.RawExtension{Raw: newRaw}, "default", "big")
+	req.OldObject = runtime.RawExtension{Raw: oldRaw}
+	req.UserInfo = adminUser()
+
+	if got := recordedDecision(t, newTestHandler(), req); got != ReasonDeniedUpdateFluxManaged {
+		t.Errorf("decision = %q, want %q (int64 precision must not be lost)", got, ReasonDeniedUpdateFluxManaged)
 	}
 }

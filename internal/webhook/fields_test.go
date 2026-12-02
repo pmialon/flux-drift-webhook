@@ -76,7 +76,7 @@ func TestFluxManagedFields(t *testing.T) {
 			wantEmpty: true,
 		},
 		{
-			name: "Update operation ignored (only Apply)",
+			name: "Update operation ignored for kustomize-controller (only Apply)",
 			managedFields: []metav1.ManagedFieldsEntry{
 				{
 					Manager:   "kustomize-controller",
@@ -85,6 +85,28 @@ func TestFluxManagedFields(t *testing.T) {
 				},
 			},
 			wantEmpty: true,
+		},
+		{
+			name: "Update operation accepted for helm-controller (Helm 3 client-side upgrade)",
+			managedFields: []metav1.ManagedFieldsEntry{
+				{
+					Manager:   "helm-controller",
+					Operation: metav1.ManagedFieldsOperationUpdate,
+					FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+				},
+			},
+			wantEmpty: false,
+		},
+		{
+			name: "malformed FieldsV1 returns error",
+			managedFields: []metav1.ManagedFieldsEntry{
+				{
+					Manager:   "kustomize-controller",
+					Operation: metav1.ManagedFieldsOperationApply,
+					FieldsV1:  metav1.NewFieldsV1(`{"f:spec":"not-a-map"}`),
+				},
+			},
+			wantErr: true,
 		},
 		{
 			name: "mixed managers - only Flux extracted",
@@ -130,6 +152,9 @@ func TestFluxManagedFields(t *testing.T) {
 			got, err := FluxManagedFields(tt.managedFields)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("FluxManagedFields() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if tt.wantErr {
 				return
 			}
 			if tt.wantEmpty && !got.Empty() {
@@ -259,7 +284,34 @@ func TestComputeFieldDiff(t *testing.T) {
 			if !tt.wantEmpty && got.Empty() {
 				t.Errorf("expected non-empty diff, got empty")
 			}
+			for _, want := range tt.wantContains {
+				if !strings.Contains(got.String(), want) {
+					t.Errorf("diff %q does not contain expected field %q", got.String(), want)
+				}
+			}
 		})
+	}
+}
+
+func TestComputeFieldDiff_MaxDepthFailClosed(t *testing.T) {
+	// Build two objects nested deeper than maxDiffDepth (50) that differ only
+	// at depth 55: ComputeFieldDiff must fail closed (non-empty diff) rather
+	// than silently returning empty.
+	buildDeep := func(leaf string) *unstructured.Unstructured {
+		curr := map[string]interface{}{"leaf": leaf}
+		for i := 0; i < maxDiffDepth+5; i++ {
+			curr = map[string]interface{}{"n": curr}
+		}
+		return &unstructured.Unstructured{Object: curr}
+	}
+
+	diff := ComputeFieldDiff(buildDeep("a"), buildDeep("b"))
+	if diff.Empty() {
+		t.Fatal("expected non-empty diff when objects differ beyond maxDiffDepth (fail-closed)")
+	}
+	sameDiff := ComputeFieldDiff(buildDeep("a"), buildDeep("a"))
+	if !sameDiff.Empty() {
+		t.Errorf("expected empty diff for identical deep objects, got: %s", sameDiff.String())
 	}
 }
 

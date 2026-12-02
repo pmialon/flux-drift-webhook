@@ -8,6 +8,9 @@ cluster-wide. Fail at render time instead of failing silently at runtime. */ -}}
 {{- if ne .Release.Namespace $fluxNS -}}
 {{- fail (printf "install the release in the Flux namespace: release namespace %q != flux namespace %q. Install with -n %s, or — only if Flux itself runs elsewhere — set config.fluxNamespace to the namespace hosting BOTH Flux and this webhook." .Release.Namespace $fluxNS $fluxNS) -}}
 {{- end -}}
+{{- if and .Values.config.namespaceLabelValue (not .Values.config.namespaceLabel) -}}
+{{- fail "config.namespaceLabelValue requires config.namespaceLabel to be set" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -100,6 +103,9 @@ spec:
             {{- if ne .Values.config.defaultReconcilerSa "flux-reconciler" }}
             - --default-reconciler-sa={{ .Values.config.defaultReconcilerSa }}
             {{- end }}
+            {{- if .Values.config.allowDryRun }}
+            - --allow-dry-run=true
+            {{- end }}
             {{- if ne .Values.webhook.failurePolicy "Ignore" }}
             - --failure-policy={{ .Values.webhook.failurePolicy }}
             {{- end }}
@@ -122,14 +128,20 @@ spec:
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if or .Values.runtime.gomaxprocs .Values.runtime.gomemlimit .Values.extraEnv }}
           env:
+            {{- with .Values.runtime.gomaxprocs }}
             - name: GOMAXPROCS
-              value: {{ .Values.runtime.gomaxprocs | quote }}
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.runtime.gomemlimit }}
             - name: GOMEMLIMIT
-              value: {{ .Values.runtime.gomemlimit | quote }}
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- end }}
           ports:
             - name: https
               containerPort: {{ .Values.ports.webhook }}

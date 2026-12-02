@@ -206,6 +206,7 @@ curl http://localhost:8080/metrics
 | `--webhook-service-name` | `flux-drift-webhook` | Name of the backing Kubernetes Service referenced in the VWC (env: `WEBHOOK_SERVICE_NAME`) |
 | `--webhook-service-port` | `443` | Port of the backing Kubernetes Service referenced in the VWC (1–65535; env: `WEBHOOK_SERVICE_PORT`) |
 | `--cert-manager-inject-ca-from` | *(empty)* | Optional `cert-manager.io/inject-ca-from` annotation (`<ns>/<cert>`) applied to the VWC so recreated VWCs self-heal `caBundle` (env: `CERT_MANAGER_INJECT_CA_FROM`) |
+| `--allow-dry-run` | `false` | Allow server-side dry-run requests (`kubectl diff` / `flux diff`) with warnings instead of denying (env: `ALLOW_DRY_RUN`) |
 | `--enable-leader-election` | `false` | Enable leader election (the deploy overlays set this `true`) |
 | `--leader-election-lease-duration` | `35s` | Interval non-leader candidates wait before force-acquiring leadership |
 | `--leader-election-renew-deadline` | `30s` | Duration the leader retries refreshing leadership before giving up |
@@ -291,16 +292,17 @@ un-manage a resource without deleting it, apply that annotation (plus
 annotation directly is denied like the bypass annotation; HelmRelease-owned
 objects are unaffected (helm-controller has no per-object equivalent).
 
-#### 2c. Ignored Fields (`.spec.ignore`)
+#### 2c. Ignored Fields (`.spec.ignore` & `HelmRelease.spec.driftDetection.ignore`)
 
 When the owning **Kustomization** excludes fields from drift detection with
-`.spec.ignore` (Flux v2.9 [DriftIgnoreRules](https://fluxcd.io/flux/components/kustomize/kustomizations/#drift-detection)),
+`.spec.ignore` (Flux v2.9 [DriftIgnoreRules](https://fluxcd.io/flux/components/kustomize/kustomizations/#drift-detection))
+or the owning **HelmRelease** excludes fields with `.spec.driftDetection.ignore`,
 the webhook waives an UPDATE whose conflicting fields are all covered
 (`allowed_drift_ignored_field`) — Flux would not correct those fields, so blocking
 a manual edit would be incoherent (the same rationale as `reconcile: disabled`).
 
 ```yaml
-# Kustomization owning the Deployment
+# Kustomization owning the Deployment (or HelmRelease under spec.driftDetection.ignore)
 spec:
   ignore:
     - paths: ["/spec/replicas"]        # let an HPA/operator own replicas
@@ -312,16 +314,15 @@ spec:
 Each rule's `paths` are RFC 6901 JSON pointers; the optional `target` Selector
 (`group`/`version`/`kind`/`name`/`namespace` as anchored regexes, plus
 `labelSelector`/`annotationSelector`) is matched against the object, mirroring
-Flux's own selector semantics. The owning Kustomization is read from the cache
-only when an edit would otherwise be denied — **no new RBAC** (the existing
-get/list/watch on `kustomizations` suffices). Fail-closed: an unreadable owner or
-a malformed matching rule waives nothing.
+Flux's own selector semantics. The owning Kustomization or HelmRelease is read
+from the cache only when an edit would otherwise be denied — **no new RBAC**
+(the existing get/list/watch on `kustomizations` and `helmreleases` suffices).
+Fail-closed: an unreadable owner or a malformed matching rule waives nothing.
 
 **Limitation:** the value diff is schema-blind and records a keyed-list/array edit
 as the whole list path, so an ignore pointer that descends into an array index or
 keyed-list member (e.g. `/spec/template/spec/containers/0/image`) does **not**
 waive — use a pointer at or above the list path (`/spec/template/spec/containers`).
-HelmRelease has no `.spec.ignore`, so HelmRelease-owned objects are unaffected.
 
 #### 3. Resource Being Deleted
 

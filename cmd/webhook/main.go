@@ -87,6 +87,7 @@ func main() {
 		webhookServiceName      string
 		webhookServicePort      int32
 		certManagerInjectCAFrom string
+		allowDryRun             bool
 
 		leaderElectionOptions leaderelection.Options
 		loggerOptions         logger.Options
@@ -100,6 +101,11 @@ func main() {
 		os.Exit(1)
 	}
 	enablePprofDefault, err := getEnvBool("ENABLE_PPROF", false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	allowDryRunDefault, err := getEnvBool("ALLOW_DRY_RUN", false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -152,6 +158,8 @@ func main() {
 		"Port of the backing Kubernetes Service referenced by the ValidatingWebhookConfiguration (1-65535)")
 	flag.StringVar(&certManagerInjectCAFrom, "cert-manager-inject-ca-from", getEnv("CERT_MANAGER_INJECT_CA_FROM", ""),
 		"Optional cert-manager.io/inject-ca-from annotation (<namespace>/<certificate>) applied to the VWC so recreated VWCs self-heal their caBundle")
+	flag.BoolVar(&allowDryRun, "allow-dry-run", allowDryRunDefault,
+		"Allow server-side dry-run requests (e.g. kubectl diff / flux diff) with warnings instead of denying (default false)")
 
 	leaderElectionOptions.BindFlags(flag.CommandLine)
 	loggerOptions.BindFlags(flag.CommandLine)
@@ -298,6 +306,7 @@ func main() {
 		SystemControllerSAs:   effectiveSystemSAs,
 		ReconcilerFallbackSAs: reconcilerFallbackSAs,
 		ExcludedNamespaces:    effectiveExcludedNamespaces,
+		AllowDryRun:           allowDryRun,
 	}
 
 	mgr.GetWebhookServer().Register(config.WebhookPath, &webhook.Admission{Handler: handler})

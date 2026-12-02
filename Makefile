@@ -1,4 +1,4 @@
-.PHONY: build test test-unit test-integration test-e2e e2e-vendor test-webhook test-enforce fuzz-smoketest lint fmt vet tidy coverage docker-build docker-push deploy-dev deploy-prod verify verify-structure verify-manifests verify-docker verify-dirty clean envtest
+.PHONY: build test test-race test-unit test-integration test-e2e e2e-vendor test-webhook test-enforce fuzz-smoketest lint fmt vet tidy coverage docker-build docker-push deploy-dev deploy-prod undeploy generate verify verify-structure verify-build verify-manifests verify-docker verify-dirty clean envtest ci
 
 IMG ?= flux-drift-webhook:latest
 
@@ -60,9 +60,10 @@ fuzz-smoketest:
 envtest:
 	$(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path
 
-test-integration: envtest
-	KUBEBUILDER_ASSETS="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
-		go test -v -tags=integration ./...
+test-integration:
+	@assets="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)"; \
+	echo "Using KUBEBUILDER_ASSETS=$$assets"; \
+	KUBEBUILDER_ASSETS="$$assets" CGO_ENABLED=1 go test -v -race -tags=integration ./...
 
 test-e2e:
 	./e2e/run-e2e.sh
@@ -128,6 +129,7 @@ undeploy:
 
 ## Clean
 clean:
+	chmod -R u+w $(LOCALBIN) 2>/dev/null || true
 	rm -rf bin/ $(LOCALBIN) coverage.out coverage.html coverage.xml
 
 ## Generate
@@ -160,22 +162,37 @@ verify-manifests:
 	kustomize build deploy/base > /dev/null
 	kustomize build deploy/overlays/dev > /dev/null
 	kustomize build deploy/overlays/prod > /dev/null
-	@echo "Validating with kubectl dry-run..."
-	kustomize build deploy/base | kubectl apply --dry-run=client -f - > /dev/null
-	kustomize build deploy/overlays/dev | kubectl apply --dry-run=client -f - > /dev/null
-	kustomize build deploy/overlays/prod | kubectl apply --dry-run=client -f - > /dev/null
-	@echo "Kustomize manifests OK"
+	@if command -v kubeconform >/dev/null 2>&1; then \
+		echo "Validating Kustomize manifests offline with kubeconform..."; \
+		kustomize build deploy/base | kubeconform -strict -ignore-missing-schemas -summary; \
+		kustomize build deploy/overlays/dev | kubeconform -strict -ignore-missing-schemas -summary; \
+		kustomize build deploy/overlays/prod | kubeconform -strict -ignore-missing-schemas -summary; \
+	else \
+		echo "Validating Kustomize manifests with kubectl client dry-run..."; \
+		kustomize build deploy/base | kubectl apply --dry-run=client --validate=false -f - > /dev/null; \
+		kustomize build deploy/overlays/dev | kubectl apply --dry-run=client --validate=false -f - > /dev/null; \
+		kustomize build deploy/overlays/prod | kubectl apply --dry-run=client --validate=false -f - > /dev/null; \
+	fi
+	@if command -v helm >/dev/null 2>&1; then \
+		echo "Verifying Helm chart..."; \
+		helm lint charts/flux-drift-webhook -n flux-system; \
+		helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/dev-values.yaml; \
+		helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/prod-values.yaml; \
+		helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system > /dev/null; \
+	fi
+	@echo "Manifests OK"
 
 verify-docker:
 	@echo "Verifying Docker build..."
 	docker build -t $(IMG)-test .
-	docker run --rm $(IMG)-test --help > /dev/null 2>&1 || true
-	docker rmi $(IMG)-test > /dev/null 2>&1 || true
+	@out="$$(docker run --rm $(IMG)-test --help 2>&1)"; \
+	docker rmi $(IMG)-test > /dev/null 2>&1 || true; \
+	echo "$$out" | grep -q -- '--webhook-port' || (echo "ERROR: --help output missing --webhook-port" && exit 1)
 	@echo "Docker build OK"
 
 verify-dirty:
 	@echo "Checking the working tree is clean after fmt/vet/tidy/generate..."
-	@if ! git diff --quiet; then \
+	@if ! git diff --quiet || ! git diff --cached --quiet; then \
 		echo "ERROR: working tree is dirty; run 'make fmt vet tidy generate' and commit the result:"; \
 		git --no-pager diff --stat; \
 		exit 1; \

@@ -30,6 +30,13 @@ log() {
 }
 
 cleanup() {
+    local rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+        log "=== E2E FAILED (exit ${rc}) — dumping diagnostics ==="
+        kubectl get pods,events -n flux-system --sort-by='.lastTimestamp' 2>/dev/null | tail -n 60 || true
+        kubectl logs -n flux-system -l app.kubernetes.io/name=flux-drift-webhook --tail=80 2>/dev/null || true
+        kubectl get validatingwebhookconfiguration -o yaml 2>/dev/null || true
+    fi
     log "Cleaning up..."
     kind delete cluster --name "${KIND_CLUSTER_NAME}" 2>/dev/null || true
 }
@@ -139,5 +146,28 @@ kubectl rollout status deployment/flux-drift-webhook -n flux-system --timeout="$
 
 log "Running enforce-mode tests..."
 bash "${SCRIPT_DIR}/test-enforce.sh"
+
+# Verify Helm chart installation and `helm test` against the live cluster.
+if command -v helm >/dev/null 2>&1; then
+    log "Testing Helm chart installation and helm test..."
+    kustomize build deploy/overlays/prod | kubectl delete --ignore-not-found -f -
+    WEBHOOK_REPO="${WEBHOOK_IMAGE%:*}"
+    WEBHOOK_TAG="${WEBHOOK_IMAGE##*:}"
+    # Side-load the helm-test busybox image when reachable (non-fatal).
+    TEST_BUSYBOX_IMAGE="${TEST_BUSYBOX_IMAGE:-docker.io/library/busybox:1.38.0}"
+    if docker pull -q "${TEST_BUSYBOX_IMAGE}" >/dev/null 2>&1; then
+        kind load docker-image "${TEST_BUSYBOX_IMAGE}" --name "${KIND_CLUSTER_NAME}" 2>/dev/null || true
+    fi
+    helm upgrade --install flux-drift-webhook "${ROOT_DIR}/charts/flux-drift-webhook" \
+        -n flux-system \
+        --wait --timeout="${TIMEOUT}" \
+        --set "image.repository=${WEBHOOK_REPO}" \
+        --set "image.tag=${WEBHOOK_TAG}" \
+        --set "image.pullPolicy=Never"
+    helm test flux-drift-webhook -n flux-system --timeout="${TIMEOUT}"
+    log "Helm chart install and helm test PASSED!"
+else
+    log "WARNING: helm not installed; skipping Helm chart smoke test"
+fi
 
 log "All E2E tests PASSED!"

@@ -9,6 +9,11 @@
       "pattern": "^$|^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$",
       "description": "Go duration (e.g. \"5m\", \"2s\") or empty for the default"
     },
+    "promDuration": {
+      "type": "string",
+      "pattern": "^$|^([0-9]+(y|w|d|h|m|s|ms))+$",
+      "description": "Prometheus duration (e.g. \"30s\", \"1m\") or empty for the default"
+    },
     "freeformObject": { "type": "object" }
   },
   "properties": {
@@ -69,8 +74,13 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "gomaxprocs": { "type": "string", "pattern": "^[0-9]+$" },
-        "gomemlimit": { "type": "string", "pattern": "^[0-9]+(KiB|MiB|GiB|TiB|B)?$" }
+        "gomaxprocs": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "string", "pattern": "^$|^[1-9][0-9]*$" }
+          ]
+        },
+        "gomemlimit": { "type": "string", "pattern": "^$|^[1-9][0-9]*(KiB|MiB|GiB|TiB|B)?$" }
       }
     },
     "livenessProbe": {
@@ -110,7 +120,8 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
-        "minAvailable": { "type": ["integer", "string"] }
+        "minAvailable": { "type": ["integer", "string", "null"] },
+        "maxUnavailable": { "type": ["integer", "string", "null"] }
       }
     },
     "webhook": {
@@ -119,7 +130,11 @@
       "properties": {
         "failurePolicy": { "type": "string", "enum": ["Ignore", "Fail"] },
         "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 30 },
-        "extraExcludedNamespaces": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } }
+        "extraExcludedNamespaces": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" }
+        }
       }
     },
     "networkPolicy": {
@@ -135,7 +150,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
-        "interval": { "$ref": "#/definitions/duration" },
+        "interval": { "$ref": "#/definitions/promDuration" },
         "path": { "type": "string" },
         "additionalLabels": { "$ref": "#/definitions/freeformObject" }
       }
@@ -207,10 +222,23 @@
             "retryPeriod": { "$ref": "#/definitions/duration" }
           }
         },
-        "kubeApiQps": { "type": "string", "pattern": "^$|^[0-9]+(\\.[0-9]+)?$" },
-        "kubeApiBurst": { "type": "string", "pattern": "^$|^[0-9]+$" },
+        "kubeApiQps": {
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "type": "string", "pattern": "^$|^[0-9]+(\\.[0-9]+)?$" }
+          ]
+        },
+        "kubeApiBurst": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "string", "pattern": "^$|^[1-9][0-9]*$" }
+          ]
+        },
         "fluxNamespace": { "type": "string" },
-        "webhookName": { "type": "string" },
+        "webhookName": {
+          "type": "string",
+          "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
         "vwcResyncInterval": { "$ref": "#/definitions/duration" },
         "discoveryInterval": { "$ref": "#/definitions/duration" },
         "namespaceLabel": { "type": "string" },
@@ -218,7 +246,8 @@
         "namespaceFetchTimeout": { "$ref": "#/definitions/duration" },
         "systemControllerSas": { "type": "string" },
         "enablePprof": { "type": "boolean" },
-        "defaultReconcilerSa": { "type": "string" }
+        "defaultReconcilerSa": { "type": "string" },
+        "allowDryRun": { "type": "boolean" }
       }
     },
     "extraArgs": { "type": "array", "items": { "type": "string" } },

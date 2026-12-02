@@ -130,7 +130,11 @@ autoscaling:
 
 podDisruptionBudget:
   enabled: true
+  # Set either minAvailable or maxUnavailable (not both). When minAvailable is
+  # an integer, it must be strictly lower than the effective minimum replicas so
+  # node drains are never deadlocked.
   minAvailable: 1
+  maxUnavailable: null
 
 # ValidatingWebhookConfiguration knobs. The chart renders these into the VWC
 # manifest AND passes them to the controller (which re-applies the VWC), so
@@ -229,6 +233,9 @@ config:
   # or the owner is unreadable. Set to "" to disable fallback in strict
   # multi-tenant clusters.
   defaultReconcilerSa: "flux-reconciler"
+  # Allow server-side dry-run requests (kubectl diff / flux diff) with warnings
+  # instead of denying. Default false preserves fail-closed enforce behaviour.
+  allowDryRun: false
 
 # Escape hatches.
 extraArgs: []

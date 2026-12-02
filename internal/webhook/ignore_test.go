@@ -198,4 +198,62 @@ func TestIgnoreSetForObject(t *testing.T) {
 			t.Error("ignoreSetForObject: expected error for invalid selector regex")
 		}
 	})
+
+	t.Run("malformed target field type fails closed", func(t *testing.T) {
+		rules := []ignoreRule{{paths: []string{"/spec/replicas"}, target: map[string]interface{}{"kind": 123}}}
+		if _, err := ignoreSetForObject(rules, depGVK, "web", "default", nil, nil); err == nil {
+			t.Error("ignoreSetForObject: expected error for non-string target.kind")
+		}
+	})
+}
+
+func TestParseOwnerIgnoreRules_HelmAndFailClosed(t *testing.T) {
+	hr := &unstructured.Unstructured{Object: map[string]interface{}{
+		"spec": map[string]interface{}{
+			"driftDetection": map[string]interface{}{
+				"ignore": []interface{}{
+					map[string]interface{}{
+						"paths":  []interface{}{"/spec/replicas"},
+						"target": map[string]interface{}{"kind": "Deployment"},
+					},
+				},
+			},
+		},
+	}}
+	rules, err := parseOwnerIgnoreRules(hr, ManagedByHelmRelease)
+	if err != nil {
+		t.Fatalf("parseOwnerIgnoreRules(HelmRelease) error = %v", err)
+	}
+	if len(rules) != 1 || rules[0].paths[0] != "/spec/replicas" {
+		t.Fatalf("got rules = %+v, want single /spec/replicas rule", rules)
+	}
+
+	// Malformed target (string instead of map) must error rather than turning
+	// into a nil match-all target!
+	badTarget := &unstructured.Unstructured{Object: map[string]interface{}{
+		"spec": map[string]interface{}{
+			"ignore": []interface{}{
+				map[string]interface{}{
+					"paths":  []interface{}{"/spec/replicas"},
+					"target": "not-a-map",
+				},
+			},
+		},
+	}}
+	if _, err := parseOwnerIgnoreRules(badTarget, ManagedByKustomization); err == nil {
+		t.Error("expected fail-closed error when ignore rule target is not a map")
+	}
+
+	badPaths := &unstructured.Unstructured{Object: map[string]interface{}{
+		"spec": map[string]interface{}{
+			"ignore": []interface{}{
+				map[string]interface{}{
+					"paths": []interface{}{int64(123)},
+				},
+			},
+		},
+	}}
+	if _, err := parseOwnerIgnoreRules(badPaths, ManagedByKustomization); err == nil {
+		t.Error("expected fail-closed error when ignore rule paths contains non-string")
+	}
 }

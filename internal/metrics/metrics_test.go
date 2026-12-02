@@ -24,7 +24,8 @@ import (
 )
 
 func TestNewMetrics(t *testing.T) {
-	m := NewMetrics()
+	reg := prometheus.NewRegistry()
+	m := NewMetricsWithRegistry(reg)
 
 	if m.requestsTotal == nil {
 		t.Error("requestsTotal should not be nil")
@@ -37,6 +38,27 @@ func TestNewMetrics(t *testing.T) {
 	}
 	if m.latencySeconds == nil {
 		t.Error("latencySeconds should not be nil")
+	}
+	if m.configUpdatesTotal == nil {
+		t.Error("configUpdatesTotal should not be nil")
+	}
+	if m.configSyncSuccess == nil {
+		t.Error("configSyncSuccess should not be nil")
+	}
+	if m.vwcCABundleValid == nil {
+		t.Error("vwcCABundleValid should not be nil")
+	}
+	if m.ownerLookupErrorsTotal == nil {
+		t.Error("ownerLookupErrorsTotal should not be nil")
+	}
+
+	// Verify pre-initialized collectors gather cleanly (and are safe under -count=2).
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather() error = %v", err)
+	}
+	if len(families) == 0 {
+		t.Error("expected pre-initialized metric families in registry")
 	}
 }
 
