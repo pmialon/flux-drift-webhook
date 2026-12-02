@@ -27,7 +27,7 @@ FLUX_VERSION ?= v2.10.0
 PODINFO_VERSION ?= 6.17.0
 
 LOCALBIN ?= $(CURDIR)/bin
-ENVTEST ?= go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.2
+ENVTEST ?= go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3
 ENVTEST_K8S_VERSION ?= 1.37.0
 
 ## Build
