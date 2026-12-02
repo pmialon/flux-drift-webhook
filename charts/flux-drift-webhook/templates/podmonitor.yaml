@@ -19,5 +19,7 @@ spec:
   podMetricsEndpoints:
     - port: metrics
       path: {{ .Values.podMonitor.path }}
-      interval: {{ .Values.podMonitor.interval }}
+      {{- with .Values.podMonitor.interval }}
+      interval: {{ . }}
+      {{- end }}
 {{- end }}

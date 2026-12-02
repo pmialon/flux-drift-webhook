@@ -17,6 +17,7 @@ limitations under the License.
 package webhook
 
 import (
+	"reflect"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,10 +28,11 @@ import (
 const (
 	// FluxKustomizeManager is the SSA field manager used by kustomize-controller.
 	FluxKustomizeManager = "kustomize-controller"
-	// FluxHelmManager is the SSA field manager used by helm-controller.
+	// FluxHelmManager is the field manager used by helm-controller.
 	FluxHelmManager = "helm-controller"
 
-	maxDiffDepth = 50
+	maxDiffDepth         = 50
+	maxValueCompareDepth = 100
 )
 
 var fluxManagerPrefixes = []string{
@@ -38,17 +40,15 @@ var fluxManagerPrefixes = []string{
 	FluxHelmManager + "/",
 }
 
-// FluxManagedFields returns the union of fields applied by a Flux SSA field
-// manager (kustomize-controller or helm-controller, with optional version
-// suffix) across the given managedFields entries.
+// FluxManagedFields returns the union of fields managed by a Flux controller
+// across the given managedFields entries: Server-Side Apply entries for
+// kustomize-controller and helm-controller, plus Update entries for
+// helm-controller (covering non-SSA Helm 3 client-side upgrades).
 func FluxManagedFields(managedFields []metav1.ManagedFieldsEntry) (*fieldpath.Set, error) {
 	result := fieldpath.NewSet()
 
 	for _, mf := range managedFields {
-		if mf.Operation != metav1.ManagedFieldsOperationApply {
-			continue
-		}
-		if !isFluxFieldManager(mf.Manager) {
+		if !isFluxManagedEntry(mf) {
 			continue
 		}
 		if mf.FieldsV1 == nil {
@@ -67,11 +67,11 @@ func FluxManagedFields(managedFields []metav1.ManagedFieldsEntry) (*fieldpath.Se
 }
 
 // HasFluxApplyManager reports whether any managedFields entry records a
-// Server-Side Apply operation under a Flux field manager name
-// (kustomize-controller or helm-controller, with optional version suffix).
+// Flux-managed ownership entry (SSA Apply under kustomize-controller or
+// helm-controller, or Update under helm-controller).
 func HasFluxApplyManager(managedFields []metav1.ManagedFieldsEntry) bool {
 	for _, mf := range managedFields {
-		if mf.Operation == metav1.ManagedFieldsOperationApply && isFluxFieldManager(mf.Manager) {
+		if isFluxManagedEntry(mf) {
 			return true
 		}
 	}
@@ -79,12 +79,12 @@ func HasFluxApplyManager(managedFields []metav1.ManagedFieldsEntry) bool {
 }
 
 // CheckFluxManagedFieldsTampering detects whether a non-Flux UPDATE introduced
-// a new Flux SSA field manager entry or expanded an existing Flux field
-// manager's FieldsV1 set compared to oldMF (for example via
+// a new Flux field manager entry or expanded an existing Flux field manager's
+// FieldsV1 set compared to oldMF (for example via
 // kubectl apply --server-side --field-manager=kustomize-controller).
 //
-// If a Flux Apply manager present in newMF did not exist in oldMF, its manager
-// name is returned in spoofedManager. If an existing Flux Apply manager gained
+// If a Flux manager entry present in newMF did not exist in oldMF, its manager
+// name is returned in spoofedManager. If an existing Flux manager entry gained
 // field ownership in newMF, those added paths are returned in added. Malformed
 // FieldsV1 returns a non-nil error so callers fail closed.
 func CheckFluxManagedFieldsTampering(
@@ -92,7 +92,7 @@ func CheckFluxManagedFieldsTampering(
 ) (added *fieldpath.Set, spoofedManager string, err error) {
 	oldByManager := make(map[string]*fieldpath.Set)
 	for _, mf := range oldMF {
-		if mf.Operation != metav1.ManagedFieldsOperationApply || !isFluxFieldManager(mf.Manager) {
+		if !isFluxManagedEntry(mf) {
 			continue
 		}
 		fields := fieldpath.NewSet()
@@ -110,7 +110,7 @@ func CheckFluxManagedFieldsTampering(
 
 	added = fieldpath.NewSet()
 	for _, mf := range newMF {
-		if mf.Operation != metav1.ManagedFieldsOperationApply || !isFluxFieldManager(mf.Manager) {
+		if !isFluxManagedEntry(mf) {
 			continue
 		}
 		newFields := fieldpath.NewSet()
@@ -131,6 +131,21 @@ func CheckFluxManagedFieldsTampering(
 	return added, "", nil
 }
 
+// isFluxManagedEntry reports whether mf represents Flux-owned fields:
+// kustomize-controller always uses SSA (Operation: Apply), while
+// helm-controller may record either Apply (SSA) or Update (classic Helm 3
+// client-side install/upgrade).
+func isFluxManagedEntry(mf metav1.ManagedFieldsEntry) bool {
+	if mf.Operation == metav1.ManagedFieldsOperationApply && isFluxFieldManager(mf.Manager) {
+		return true
+	}
+	return mf.Operation == metav1.ManagedFieldsOperationUpdate && isHelmFieldManager(mf.Manager)
+}
+
+func isHelmFieldManager(manager string) bool {
+	return manager == FluxHelmManager || strings.HasPrefix(manager, fluxManagerPrefixes[1])
+}
+
 // isFluxFieldManager matches exact name or name with version suffix
 // (e.g. "kustomize-controller/v2.0.0").
 func isFluxFieldManager(manager string) bool {
@@ -142,7 +157,8 @@ func isFluxFieldManager(manager string) bool {
 
 // ComputeFieldDiff returns the set of field paths whose values differ between
 // oldObj and newObj (added, removed, or changed). A nil operand yields an empty
-// set. Recursion is bounded by maxDiffDepth.
+// set. Recursion is bounded by maxDiffDepth (failing closed by recording the
+// ancestor path if subtrees at maxDiffDepth differ).
 func ComputeFieldDiff(oldObj, newObj *unstructured.Unstructured) *fieldpath.Set {
 	if oldObj == nil || newObj == nil {
 		return fieldpath.NewSet()
@@ -155,67 +171,78 @@ func ComputeFieldDiff(oldObj, newObj *unstructured.Unstructured) *fieldpath.Set 
 
 func diffMaps(oldMap, newMap map[string]interface{}, prefix fieldpath.Path, set *fieldpath.Set, depth int) {
 	if depth >= maxDiffDepth {
+		// Fail closed: if subtrees at or beyond maxDiffDepth differ, mark the
+		// ancestor path as modified instead of silently ignoring deep drift.
+		if !reflect.DeepEqual(oldMap, newMap) {
+			set.Insert(prefix)
+		}
 		return
 	}
 
 	for key, newVal := range newMap {
-		fieldName := key
-		currentPath := copyAppend(prefix, fieldpath.PathElement{FieldName: &fieldName})
-
 		oldVal, exists := oldMap[key]
 		if !exists {
-			set.Insert(currentPath)
+			fieldName := key
+			set.Insert(copyAppend(prefix, fieldpath.PathElement{FieldName: &fieldName}))
 			continue
 		}
 
-		diffValues(oldVal, newVal, currentPath, set, depth+1)
+		diffValues(oldVal, newVal, prefix, key, set, depth+1)
 	}
 
 	for key := range oldMap {
 		if _, exists := newMap[key]; !exists {
 			fieldName := key
-			currentPath := copyAppend(prefix, fieldpath.PathElement{FieldName: &fieldName})
-			set.Insert(currentPath)
+			set.Insert(copyAppend(prefix, fieldpath.PathElement{FieldName: &fieldName}))
 		}
 	}
 }
 
-func diffValues(oldVal, newVal interface{}, path fieldpath.Path, set *fieldpath.Set, depth int) {
+func diffValues(oldVal, newVal interface{}, prefix fieldpath.Path, key string, set *fieldpath.Set, depth int) {
 	switch oldTyped := oldVal.(type) {
 	case map[string]interface{}:
 		if newTyped, ok := newVal.(map[string]interface{}); ok {
-			diffMaps(oldTyped, newTyped, path, set, depth)
+			fieldName := key
+			diffMaps(oldTyped, newTyped, copyAppend(prefix, fieldpath.PathElement{FieldName: &fieldName}), set, depth)
 			return
 		}
 	case []interface{}:
 		if newTyped, ok := newVal.([]interface{}); ok {
-			if !slicesEqual(oldTyped, newTyped) {
-				set.Insert(path)
+			if !slicesEqualBounded(oldTyped, newTyped, 0) {
+				fieldName := key
+				set.Insert(copyAppend(prefix, fieldpath.PathElement{FieldName: &fieldName}))
 			}
 			return
 		}
 	default:
-		if oldVal == newVal {
+		if scalarsEqual(oldVal, newVal) {
 			return
 		}
 	}
 
-	set.Insert(path)
+	fieldName := key
+	set.Insert(copyAppend(prefix, fieldpath.PathElement{FieldName: &fieldName}))
 }
 
-func slicesEqual(a, b []interface{}) bool {
+func slicesEqualBounded(a, b []interface{}, depth int) bool {
+	if depth >= maxValueCompareDepth {
+		return false
+	}
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if !valuesEqual(a[i], b[i]) {
+		if !valuesEqualBounded(a[i], b[i], depth+1) {
 			return false
 		}
 	}
 	return true
 }
 
-func valuesEqual(a, b interface{}) bool {
+func valuesEqualBounded(a, b interface{}, depth int) bool {
+	if depth >= maxValueCompareDepth {
+		return false
+	}
 	switch aTyped := a.(type) {
 	case map[string]interface{}:
 		bTyped, ok := b.(map[string]interface{})
@@ -224,7 +251,7 @@ func valuesEqual(a, b interface{}) bool {
 		}
 		for k, v := range aTyped {
 			bv, exists := bTyped[k]
-			if !exists || !valuesEqual(v, bv) {
+			if !exists || !valuesEqualBounded(v, bv, depth+1) {
 				return false
 			}
 		}
@@ -234,9 +261,36 @@ func valuesEqual(a, b interface{}) bool {
 		if !ok {
 			return false
 		}
-		return slicesEqual(aTyped, bTyped)
+		return slicesEqualBounded(aTyped, bTyped, depth+1)
 	default:
+		return scalarsEqual(a, b)
+	}
+}
+
+// scalarsEqual compares non-container JSON/unstructured scalar values without
+// panicking if a caller passes an uncomparable Go type.
+func scalarsEqual(a, b interface{}) bool {
+	if a == nil || b == nil {
 		return a == b
+	}
+	switch av := a.(type) {
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	case int64:
+		bv, ok := b.(int64)
+		return ok && av == bv
+	case float64:
+		bv, ok := b.(float64)
+		return ok && av == bv
+	case int:
+		bv, ok := b.(int)
+		return ok && av == bv
+	default:
+		return reflect.DeepEqual(a, b)
 	}
 }
 

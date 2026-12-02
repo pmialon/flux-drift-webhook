@@ -1,10 +1,20 @@
 {{- if .Values.certManager.enabled -}}
+{{- if and (not .Values.certManager.issuer.create) (not .Values.certManager.issuer.name) -}}
+{{- fail "certManager.issuer.create=false requires certManager.issuer.name to be set" -}}
+{{- end -}}
+{{- $alg := .Values.certManager.certificate.privateKey.algorithm -}}
+{{- $size := int .Values.certManager.certificate.privateKey.size -}}
+{{- if and (eq $alg "RSA") (lt $size 2048) -}}
+{{- fail (printf "certManager.certificate.privateKey.size=%d is too small for RSA (must be >= 2048)" $size) -}}
+{{- end -}}
 {{- if .Values.certManager.issuer.create }}
 apiVersion: cert-manager.io/v1
-kind: Issuer
+kind: {{ .Values.certManager.issuer.kind }}
 metadata:
   name: {{ include "flux-drift-webhook.issuerName" . }}
+  {{- if ne .Values.certManager.issuer.kind "ClusterIssuer" }}
   namespace: {{ .Release.Namespace }}
+  {{- end }}
   labels:
     {{- include "flux-drift-webhook.labels" . | nindent 4 }}
 spec:
@@ -33,6 +43,8 @@ spec:
     name: {{ include "flux-drift-webhook.issuerName" . }}
     kind: {{ .Values.certManager.issuer.kind }}
   privateKey:
-    algorithm: {{ .Values.certManager.certificate.privateKey.algorithm }}
-    size: {{ .Values.certManager.certificate.privateKey.size }}
+    algorithm: {{ $alg }}
+    {{- if ne $alg "Ed25519" }}
+    size: {{ $size }}
+    {{- end }}
 {{- end }}

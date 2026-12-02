@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+	sigsjson "sigs.k8s.io/json"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 
 	"github.com/pmialon/flux-drift-webhook/internal/config"
@@ -71,6 +72,15 @@ type DriftPreventionHandler struct {
 	// config.BuildExcludedNamespaces). When empty, falls back to
 	// config.ExcludedNamespaces().
 	ExcludedNamespaces []string
+	// AllowDryRun allows server-side dry-run requests (e.g. kubectl diff /
+	// flux diff) with warnings instead of blocking them when true. Default
+	// false preserves fail-closed enforce behaviour on dry-run previews while
+	// still suppressing denial/conflict alert counters on dry-run requests.
+	AllowDryRun bool
+}
+
+func isDryRun(req admission.Request) bool {
+	return req.DryRun != nil && *req.DryRun
 }
 
 // Handle evaluates an admission request and allows or denies it according to
@@ -83,6 +93,7 @@ func (h *DriftPreventionHandler) Handle(ctx context.Context, req admission.Reque
 		"name", req.Name,
 		"kind", req.Kind.Kind,
 		"user", req.UserInfo.Username,
+		"dryRun", isDryRun(req),
 	)
 
 	// Sub-resource requests (status, scale, ...) do not carry the parent object
@@ -211,8 +222,9 @@ func (h *DriftPreventionHandler) extractRequestMetadata(
 func (h *DriftPreventionHandler) buildResponse(
 	req admission.Request, decision decisionResult, log logr.Logger,
 ) admission.Response {
+	dryRun := isDryRun(req)
 	h.Metrics.RecordRequest(string(req.Operation), decision.reason)
-	if !decision.allowed {
+	if !decision.allowed && !dryRun {
 		h.Metrics.RecordDenial(string(req.Operation), req.Kind.Kind)
 	}
 
@@ -221,6 +233,17 @@ func (h *DriftPreventionHandler) buildResponse(
 		resp := admission.Allowed(fmt.Sprintf("audit-only: %s", decision.message))
 		resp.Warnings = []string{
 			"⚠️  AUDIT MODE: This operation would be BLOCKED in enforce mode",
+			decision.message,
+		}
+		return resp
+	}
+
+	if h.AllowDryRun && dryRun && !decision.allowed {
+		log.Info("DRY-RUN: allowing request that would be denied on real apply",
+			"reason", decision.reason, "message", decision.message)
+		resp := admission.Allowed(fmt.Sprintf("dry-run: %s", decision.message))
+		resp.Warnings = []string{
+			"DRY-RUN MODE: This operation would be BLOCKED on a real apply",
 			decision.message,
 		}
 		return resp
@@ -345,13 +368,15 @@ func (h *DriftPreventionHandler) checkFluxOwnership(
 
 			// Dual/multiple ownership: the Flux owner labels flipped between two
 			// reconcilers. Record the conflicting owner pair so the culprits are
-			// directly identifiable in the metric.
+			// directly identifiable in the metric (skipped on dry-run previews).
 			newFluxInfo := GetFluxManagementInfo(objMeta.Labels)
-			h.Metrics.RecordOwnershipConflict(
-				req.Kind.Kind,
-				fluxOwnerKey(oldFluxInfo),
-				fluxOwnerKey(newFluxInfo),
-			)
+			if !isDryRun(req) {
+				h.Metrics.RecordOwnershipConflict(
+					req.Kind.Kind,
+					fluxOwnerKey(oldFluxInfo),
+					fluxOwnerKey(newFluxInfo),
+				)
+			}
 			return decisionResult{
 				allowed: false,
 				reason:  ReasonDeniedWrongFluxController,
@@ -939,10 +964,10 @@ func (h *DriftPreventionHandler) checkUpdateFieldConflict(
 	}
 
 	if !conflict.Empty() {
-		log.Info("update conflicts waived by Kustomization .spec.ignore",
+		log.Info("update conflicts waived by Flux drift ignore rules",
 			"waivedFields", conflict.String(), "user", req.UserInfo.Username)
 		return decisionResult{true, ReasonAllowedDriftIgnoredField,
-			"modified fields are excluded from drift detection by the owning Kustomization's .spec.ignore"}
+			"modified fields are excluded from drift detection by the owning Flux resource's ignore rules"}
 	}
 
 	log.V(1).Info("update does not affect Flux-managed fields, allowing", "user", req.UserInfo.Username)
@@ -950,11 +975,10 @@ func (h *DriftPreventionHandler) checkUpdateFieldConflict(
 		"modified fields do not overlap with Flux-managed fields"}
 }
 
-// driftIgnoreSet returns the field paths the owning Kustomization excludes from
-// drift detection via .spec.ignore (Flux DriftIgnoreRules) for this object, or an
-// empty set when there are none. Only Kustomization owners carry .spec.ignore, so
-// HelmRelease-owned objects always yield an empty set. Fails closed to an empty
-// set (no waiver) when the owner cannot be read or a matching rule is malformed.
+// driftIgnoreSet returns the field paths the owning Kustomization (.spec.ignore)
+// or HelmRelease (.spec.driftDetection.ignore) excludes from drift detection
+// for this object, or an empty set when there are none. Fails closed to an
+// empty set (no waiver) when the owner cannot be read or a rule is malformed.
 // The owner is fetched (cache-backed) only on the would-deny path, so the common
 // no-conflict UPDATE is unaffected. Matching uses the OLD object's identity and
 // metadata, consistent with the rest of the field check.
@@ -965,14 +989,18 @@ func (h *DriftPreventionHandler) driftIgnoreSet(
 	fluxInfo FluxManagementInfo,
 	log logr.Logger,
 ) *fieldpath.Set {
-	if fluxInfo.ManagedBy != ManagedByKustomization {
+	if fluxInfo.ManagedBy != ManagedByKustomization && fluxInfo.ManagedBy != ManagedByHelmRelease {
 		return fieldpath.NewSet()
 	}
 	owner, ok := h.getOwner(ctx, fluxInfo, log)
 	if !ok {
 		return fieldpath.NewSet()
 	}
-	rules := parseIgnoreRules(owner)
+	rules, err := parseOwnerIgnoreRules(owner, fluxInfo.ManagedBy)
+	if err != nil {
+		log.V(1).Info("malformed drift ignore rules; not waiving", "error", err)
+		return fieldpath.NewSet()
+	}
 	if len(rules) == 0 {
 		return fieldpath.NewSet()
 	}
@@ -984,28 +1012,28 @@ func (h *DriftPreventionHandler) driftIgnoreSet(
 		oldObjMeta.Labels, oldObjMeta.Annotations,
 	)
 	if err != nil {
-		log.V(1).Info("could not evaluate .spec.ignore rules; not waiving", "error", err)
+		log.V(1).Info("could not evaluate drift ignore rules; not waiving", "error", err)
 		return fieldpath.NewSet()
 	}
 	return ignoreSet
 }
 
 // parseAndDiff parses old/new objects and computes the field diff. Fail-closed:
-// a parse failure yields the deny decision directly (nil on success). This is
-// defence in depth — the apiserver hands us well-formed JSON, and malformed
-// payloads normally fail metadata extraction first (denied_metadata_error).
+// a parse failure yields the deny decision directly (nil on success). Uses
+// sigs.k8s.io/json.UnmarshalCaseSensitivePreserveInts so int64 values > 2^53
+// are preserved exactly instead of colliding after float64 rounding.
 func (h *DriftPreventionHandler) parseAndDiff(
 	req admission.Request, log logr.Logger,
 ) (*fieldpath.Set, *decisionResult) {
 	oldObj := &unstructured.Unstructured{}
-	if err := json.Unmarshal(req.OldObject.Raw, &oldObj.Object); err != nil {
+	if err := sigsjson.UnmarshalCaseSensitivePreserveInts(req.OldObject.Raw, &oldObj.Object); err != nil {
 		log.Error(err, "failed to parse old object for field diff")
 		return nil, &decisionResult{false, ReasonDeniedParseError,
 			"failed to parse old object for Flux-managed resource"}
 	}
 
 	newObj := &unstructured.Unstructured{}
-	if err := json.Unmarshal(req.Object.Raw, &newObj.Object); err != nil {
+	if err := sigsjson.UnmarshalCaseSensitivePreserveInts(req.Object.Raw, &newObj.Object); err != nil {
 		log.Error(err, "failed to parse new object for field diff")
 		return nil, &decisionResult{false, ReasonDeniedParseError,
 			"failed to parse new object for Flux-managed resource"}
@@ -1036,13 +1064,19 @@ func isOwningController(operation admissionv1.Operation, newLabels, oldLabels ma
 }
 
 func (h *DriftPreventionHandler) extractMetadata(raw []byte, meta *metav1.ObjectMeta) error {
-	var obj struct {
-		metav1.ObjectMeta `json:"metadata"`
+	var env struct {
+		Metadata json.RawMessage `json:"metadata"`
 	}
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := json.Unmarshal(raw, &env); err != nil {
 		return fmt.Errorf("unmarshal metadata: %w", err)
 	}
-	*meta = obj.ObjectMeta
+	if len(env.Metadata) == 0 {
+		*meta = metav1.ObjectMeta{}
+		return nil
+	}
+	if err := json.Unmarshal(env.Metadata, meta); err != nil {
+		return fmt.Errorf("unmarshal metadata: %w", err)
+	}
 	return nil
 }
 

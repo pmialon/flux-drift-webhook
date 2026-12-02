@@ -28,11 +28,13 @@ WEBHOOK_CLUSTERROLE="${WEBHOOK_CLUSTERROLE:-flux-drift-webhook}"
 # resourceVersion and is rejected as a conflict.
 NS_VERBS_BACKUP="${TMPDIR_TEST}/ns-verbs.json"
 NS_RULE_INDEX="${TMPDIR_TEST}/ns-rule-index"
-# Local port for the /readyz port-forward; override if 18081 is taken.
-READYZ_LOCAL_PORT="${READYZ_LOCAL_PORT:-18081}"
+# Local port for the /readyz port-forward; empty (default) asks kubectl to bind
+# an ephemeral loopback port so parallel/local runs never collide on 18081.
+READYZ_LOCAL_PORT="${READYZ_LOCAL_PORT:-}"
 # How long the replacement pod must stay not-Ready for the gate to be proven.
 # Comfortably above a healthy startup (~10s) so the assertion is not a race.
 READY_GATE_SECONDS="${READY_GATE_SECONDS:-45}"
+NEW_POD=""
 
 # Counters
 PASS=0
@@ -105,22 +107,26 @@ assert_success() {
     return 0
 }
 
-# check_webhook_log searches webhook logs (since START_TIME) for a decision reason.
+# check_webhook_log searches webhook logs (since START_TIME) for a decision reason,
+# retrying briefly to tolerate async log flushing across replicas.
 check_webhook_log() {
     local decision="$1"
     local resource_name="$2"
-    local log_output
-    log_output=$(kubectl logs "deploy/${WEBHOOK_DEPLOY}" \
-        -n "${WEBHOOK_NS}" \
-        -c "${WEBHOOK_CONTAINER}" \
-        --since-time="${START_TIME}" 2>/dev/null || true)
-    if echo "${log_output}" | grep -q "\"decision\":\"${decision}\"" ||
-       echo "${log_output}" | grep -q "\"reason\":\"${decision}\""; then
-        log "    log check: found '${decision}' in webhook logs"
-        return 0
-    fi
-    log "    log check: '${decision}' not found for '${resource_name}' (may appear later)"
-    return 0  # Non-fatal — logs may be buffered or at debug level
+    local log_output attempt
+    for attempt in 1 2 3 4 5; do
+        log_output=$(kubectl logs -l app.kubernetes.io/name=flux-drift-webhook \
+            -n "${WEBHOOK_NS}" \
+            -c "${WEBHOOK_CONTAINER}" \
+            --since-time="${START_TIME}" --prefix=false 2>/dev/null || true)
+        if echo "${log_output}" | grep -q "\"decision\":\"${decision}\"" ||
+           echo "${log_output}" | grep -q "\"reason\":\"${decision}\""; then
+            log "    log check: found '${decision}' in webhook logs for '${resource_name}'"
+            return 0
+        fi
+        sleep 1
+    done
+    log "    log check: '${decision}' not found in info logs for '${resource_name}' (may be logged at debug level)"
+    return 0
 }
 
 # write_manifest writes a YAML manifest to a temp file and returns its path.
@@ -138,27 +144,32 @@ write_manifest() {
 readyz_verbose() {
     local pod="$1"
     local pf_log="${TMPDIR_TEST}/port-forward.log"
+    local pf_spec="${READYZ_LOCAL_PORT}:8081"
+    local bound_port="${READYZ_LOCAL_PORT}"
     READYZ_BODY=""
     READYZ_CODE="000"
 
     kubectl port-forward -n "${WEBHOOK_NS}" "pod/${pod}" \
-        "${READYZ_LOCAL_PORT}:8081" >"${pf_log}" 2>&1 &
+        "${pf_spec}" >"${pf_log}" 2>&1 &
     local pf_pid=$!
 
     # Plain `cmd && break` would abort the script under `set -e` on every
     # iteration where the grep does not match yet, so keep the tests in `if`.
     local i
     for i in $(seq 1 50); do
-        if grep -q "Forwarding from" "${pf_log}" 2>/dev/null; then
+        if grep -q "Forwarding from 127.0.0.1:" "${pf_log}" 2>/dev/null; then
+            bound_port=$(sed -nE 's/.*Forwarding from 127\.0\.0\.1:([0-9]+) ->.*/\1/p' "${pf_log}" | head -n1)
             break
         fi
         sleep 0.2
     done
 
-    local raw
-    set +e
-    raw=$(curl -s -m 5 -w '\n%{http_code}' "http://127.0.0.1:${READYZ_LOCAL_PORT}/readyz?verbose")
-    set -e
+    local raw=""
+    if [[ -n "${bound_port}" ]]; then
+        set +e
+        raw=$(curl -s -m 5 -w '\n%{http_code}' "http://127.0.0.1:${bound_port}/readyz?verbose")
+        set -e
+    fi
     kill "${pf_pid}" >/dev/null 2>&1 || true
     wait "${pf_pid}" 2>/dev/null || true
 

@@ -40,11 +40,13 @@ func TestStripOwnerForCache(t *testing.T) {
 			"resourceVersion": "12345",
 			"uid":             "abc-def",
 			"labels":          map[string]any{"team": "platform"},
+			"annotations":     map[string]any{"kubectl.kubernetes.io/last-applied-configuration": "huge-json-blob"},
 			"managedFields":   []any{map[string]any{"manager": "kustomize-controller"}},
 		},
 		"spec": map[string]any{
 			"serviceAccountName": "flux-reconciler",
 			"ignore":             []any{map[string]any{"paths": []any{"/spec/replicas"}}},
+			"driftDetection":     map[string]any{"ignore": []any{map[string]any{"paths": []any{"/spec/replicas"}}}},
 			"path":               "./apps",
 			"interval":           "10m",
 			"patches":            []any{map[string]any{"patch": "very large strategic merge patch"}},
@@ -65,6 +67,12 @@ func TestStripOwnerForCache(t *testing.T) {
 		t.Fatalf("StripOwnerForCache() returned %T, want *unstructured.Unstructured", out)
 	}
 
+	// Input metadata must not be mutated in place.
+	origMeta := fat.Object["metadata"].(map[string]any)
+	if _, exists := origMeta["managedFields"]; !exists {
+		t.Error("StripOwnerForCache mutated caller's metadata map in place")
+	}
+
 	want := map[string]any{
 		"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
 		"kind":       "Kustomization",
@@ -78,6 +86,7 @@ func TestStripOwnerForCache(t *testing.T) {
 		"spec": map[string]any{
 			"serviceAccountName": "flux-reconciler",
 			"ignore":             []any{map[string]any{"paths": []any{"/spec/replicas"}}},
+			"driftDetection":     map[string]any{"ignore": []any{map[string]any{"paths": []any{"/spec/replicas"}}}},
 		},
 		"status": map[string]any{
 			"inventory": map[string]any{"entries": []any{map[string]any{"id": "default_app_apps_Deployment", "v": "v1"}}},

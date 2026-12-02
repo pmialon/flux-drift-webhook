@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -27,36 +29,82 @@ import (
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 )
 
-// ignoreRule is a parsed Kustomization .spec.ignore entry: RFC 6901 JSON pointer
-// paths, optionally scoped to objects matching target (a kustomize Selector).
+const maxCachedRegexes = 512
+
+var (
+	anchoredRegexCache     sync.Map
+	anchoredRegexCacheSize atomic.Int64
+)
+
+// ignoreRule is a parsed Flux drift-ignore entry (Kustomization .spec.ignore
+// or HelmRelease .spec.driftDetection.ignore): RFC 6901 JSON pointer paths,
+// optionally scoped to objects matching target (a kustomize Selector).
 type ignoreRule struct {
 	paths  []string
 	target map[string]interface{}
 }
 
-// parseIgnoreRules extracts .spec.ignore from the owning Kustomization. Only
-// Kustomization owners carry this field; a nil, empty or malformed value yields
-// no rules. Entries without paths are skipped.
+// parseIgnoreRules extracts .spec.ignore from a Kustomization. Kept as a
+// convenience wrapper for unit tests; production code calls
+// parseOwnerIgnoreRules so malformed entries fail closed.
 func parseIgnoreRules(owner *unstructured.Unstructured) []ignoreRule {
-	entries, _, err := unstructured.NestedSlice(owner.Object, "spec", "ignore")
-	if err != nil || len(entries) == 0 {
+	rules, err := parseOwnerIgnoreRules(owner, ManagedByKustomization)
+	if err != nil {
 		return nil
+	}
+	return rules
+}
+
+// parseOwnerIgnoreRules extracts drift-ignore rules from the owning Flux
+// resource: .spec.ignore for Kustomizations and .spec.driftDetection.ignore
+// for HelmReleases. Fails closed on type mismatches (e.g. a non-map target or
+// non-string path) so a malformed rule can never degrade into a match-all
+// waiver.
+func parseOwnerIgnoreRules(owner *unstructured.Unstructured, managedBy string) ([]ignoreRule, error) {
+	if owner == nil {
+		return nil, nil
+	}
+	var fields []string
+	switch managedBy {
+	case ManagedByKustomization:
+		fields = []string{"spec", fieldIgnore}
+	case ManagedByHelmRelease:
+		fields = []string{"spec", "driftDetection", fieldIgnore}
+	default:
+		return nil, nil
+	}
+
+	entries, found, err := unstructured.NestedSlice(owner.Object, fields...)
+	if err != nil {
+		return nil, fmt.Errorf("malformed %s: %w", strings.Join(fields, "."), err)
+	}
+	if !found || len(entries) == 0 {
+		return nil, nil
 	}
 
 	rules := make([]ignoreRule, 0, len(entries))
-	for _, e := range entries {
+	for i, e := range entries {
 		entry, ok := e.(map[string]interface{})
 		if !ok {
+			return nil, fmt.Errorf("malformed ignore rule at index %d: expected object, got %T", i, e)
+		}
+		paths, pathsFound, err := unstructured.NestedStringSlice(entry, "paths")
+		if err != nil {
+			return nil, fmt.Errorf("malformed paths in ignore rule at index %d: %w", i, err)
+		}
+		if !pathsFound || len(paths) == 0 {
 			continue
 		}
-		paths, _, _ := unstructured.NestedStringSlice(entry, "paths")
-		if len(paths) == 0 {
-			continue
+		target, targetFound, err := unstructured.NestedMap(entry, "target")
+		if err != nil {
+			return nil, fmt.Errorf("malformed target in ignore rule at index %d: %w", i, err)
 		}
-		target, _, _ := unstructured.NestedMap(entry, "target")
+		if !targetFound {
+			target = nil
+		}
 		rules = append(rules, ignoreRule{paths: paths, target: target})
 	}
-	return rules
+	return rules, nil
 }
 
 // ignoreSetForObject returns the union of JSON-pointer paths from every ignore
@@ -141,7 +189,10 @@ func ruleMatchesObject(
 		"name": name, "namespace": namespace,
 	}
 	for key, value := range patterns {
-		pattern, _, _ := unstructured.NestedString(target, key)
+		pattern, _, err := unstructured.NestedString(target, key)
+		if err != nil {
+			return false, fmt.Errorf("malformed target.%s: %w", key, err)
+		}
 		ok, err := anchoredRegexMatch(pattern, value)
 		if err != nil || !ok {
 			return ok, err
@@ -155,14 +206,23 @@ func ruleMatchesObject(
 }
 
 // anchoredRegexMatch reports whether value matches pattern as an anchored regex.
-// An empty pattern matches anything.
+// An empty pattern matches anything. Compiled regular expressions are cached in
+// a bounded sync.Map to keep repeated admission checks allocation-light.
 func anchoredRegexMatch(pattern, value string) (bool, error) {
 	if pattern == "" {
 		return true, nil
 	}
+	if cached, ok := anchoredRegexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp).MatchString(value), nil
+	}
 	re, err := regexp.Compile("^(?:" + pattern + ")$")
 	if err != nil {
 		return false, fmt.Errorf("invalid selector regex %q: %w", pattern, err)
+	}
+	if anchoredRegexCacheSize.Load() < maxCachedRegexes {
+		if _, loaded := anchoredRegexCache.LoadOrStore(pattern, re); !loaded {
+			anchoredRegexCacheSize.Add(1)
+		}
 	}
 	return re.MatchString(value), nil
 }
@@ -170,7 +230,10 @@ func anchoredRegexMatch(pattern, value string) (bool, error) {
 // selectorMatches reports whether the object's labels or annotations satisfy the
 // Kubernetes selector at target[key]. An empty selector matches anything.
 func selectorMatches(target map[string]interface{}, key string, set map[string]string) (bool, error) {
-	expr, _, _ := unstructured.NestedString(target, key)
+	expr, _, err := unstructured.NestedString(target, key)
+	if err != nil {
+		return false, fmt.Errorf("malformed target.%s: %w", key, err)
+	}
 	if expr == "" {
 		return true, nil
 	}

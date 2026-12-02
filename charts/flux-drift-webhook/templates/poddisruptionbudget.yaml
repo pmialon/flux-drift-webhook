@@ -1,4 +1,18 @@
 {{- if .Values.podDisruptionBudget.enabled -}}
+{{- $hasMin := not (kindIs "invalid" .Values.podDisruptionBudget.minAvailable) -}}
+{{- $hasMax := not (kindIs "invalid" .Values.podDisruptionBudget.maxUnavailable) -}}
+{{- if and $hasMin $hasMax -}}
+{{- fail "podDisruptionBudget cannot set both minAvailable and maxUnavailable" -}}
+{{- end -}}
+{{- if and (not $hasMin) (not $hasMax) -}}
+{{- fail "podDisruptionBudget.enabled=true requires either minAvailable or maxUnavailable" -}}
+{{- end -}}
+{{- $minReplicas := int (ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled) -}}
+{{- if and $hasMin (not (kindIs "string" .Values.podDisruptionBudget.minAvailable)) -}}
+{{- if ge (int .Values.podDisruptionBudget.minAvailable) $minReplicas -}}
+{{- fail (printf "podDisruptionBudget.minAvailable (%d) must be strictly less than effective minimum replicas (%d) to avoid deadlocking node drains" (int .Values.podDisruptionBudget.minAvailable) $minReplicas) -}}
+{{- end -}}
+{{- end -}}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -7,7 +21,12 @@ metadata:
   labels:
     {{- include "flux-drift-webhook.labels" . | nindent 4 }}
 spec:
+  {{- if $hasMin }}
   minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- end }}
+  {{- if $hasMax }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "flux-drift-webhook.selectorLabels" . | nindent 6 }}

@@ -4,7 +4,7 @@ Mode: {{ if .Values.config.auditOnly }}AUDIT-ONLY (logs denials without blocking
 
 {{- if .Values.certManager.enabled }}
 
-TLS is managed by cert-manager (Issuer "{{ include "flux-drift-webhook.issuerName" . }}" +
+TLS is managed by cert-manager ({{ .Values.certManager.issuer.kind }} "{{ include "flux-drift-webhook.issuerName" . }}" +
 Certificate "{{ include "flux-drift-webhook.certName" . }}"). Ensure cert-manager is installed and its
 ca-injector has populated the webhook caBundle.
 {{- else }}

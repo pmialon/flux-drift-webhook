@@ -72,7 +72,10 @@ func isOwnerGVK(gvk schema.GroupVersionKind) bool {
 	return false
 }
 
-const kindNamespace = "Namespace"
+const (
+	kindNamespace = "Namespace"
+	fieldIgnore   = "ignore"
+)
 
 // NamespaceMetadata returns the object the handler uses for cached Namespace
 // reads: a PartialObjectMetadata, which the controller-runtime cache serves
@@ -92,15 +95,17 @@ func NamespaceMetadata() *metav1.PartialObjectMetadata {
 // fields the handler reads from a cached Kustomization/HelmRelease. Everything
 // else is dropped before the object enters the informer store.
 var (
-	ownerCacheSpecFields   = []string{"serviceAccountName", "ignore"}
+	ownerCacheSpecFields   = []string{"serviceAccountName", fieldIgnore, "driftDetection"}
 	ownerCacheStatusFields = []string{"inventory"}
+	ownerCacheMetaFields   = []string{"name", "namespace", "uid", "resourceVersion", "generation", "deletionTimestamp", "labels"}
 )
 
 // StripOwnerForCache is the informer transform for cached Kustomizations and
-// HelmReleases. It keeps the identity fields the informer machinery needs
-// (metadata minus managedFields) plus exactly the fields the handler reads,
-// and passes through anything that is not an unstructured object (e.g. watch
-// tombstones).
+// HelmReleases. It keeps only the metadata fields the informer machinery needs
+// (dropping managedFields and arbitrarily large annotations such as
+// kubectl.kubernetes.io/last-applied-configuration without mutating the input
+// map in place) plus exactly the fields the handler reads, and passes through
+// anything that is not an unstructured object (e.g. watch tombstones).
 func StripOwnerForCache(obj any) (any, error) {
 	u, ok := obj.(*unstructured.Unstructured)
 	if !ok {
@@ -108,13 +113,19 @@ func StripOwnerForCache(obj any) (any, error) {
 	}
 
 	slim := map[string]any{}
-	for _, key := range []string{"apiVersion", "kind", "metadata"} {
+	for _, key := range []string{"apiVersion", "kind"} {
 		if v, found := u.Object[key]; found {
 			slim[key] = v
 		}
 	}
-	if meta, ok := slim["metadata"].(map[string]any); ok {
-		delete(meta, "managedFields")
+	if meta, ok := u.Object["metadata"].(map[string]any); ok {
+		slimMeta := make(map[string]any, len(ownerCacheMetaFields))
+		for _, k := range ownerCacheMetaFields {
+			if v, found := meta[k]; found {
+				slimMeta[k] = v
+			}
+		}
+		slim["metadata"] = slimMeta
 	}
 	copyFields(u.Object, slim, "spec", ownerCacheSpecFields)
 	copyFields(u.Object, slim, "status", ownerCacheStatusFields)

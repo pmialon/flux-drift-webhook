@@ -95,6 +95,7 @@ manifest() {
 
 cleanup() {
     kubectl delete namespace "${TEST_NS}" --wait=false >/dev/null 2>&1 || true
+    kubectl delete namespace "${TEST_NS}-squat" --wait=false >/dev/null 2>&1 || true
     kubectl delete kustomization "${OWNER_NAME}" -n "${WEBHOOK_NS}" --wait=false >/dev/null 2>&1 || true
     kubectl delete helmrelease "${HELM_OWNER_NAME}" -n "${WEBHOOK_NS}" --wait=false >/dev/null 2>&1 || true
     rm -rf "${TMPDIR_TEST}"
@@ -174,11 +175,12 @@ YAML
 )
 kubectl apply -f "${MANIFEST}" >/dev/null
 
-# .status.inventory declares one ConfigMap as Flux-managed. The id format is
-# <namespace>_<name>_<group>_<kind>; the core group is empty, hence "__".
+# .status.inventory declares one ConfigMap and one cluster-scoped Namespace as Flux-managed.
+# The id format is <namespace>_<name>_<group>_<kind>; cluster-scoped kinds (incl. Namespace)
+# have an empty namespace segment, hence "_<name>__Namespace".
 kubectl patch kustomization "${OWNER_NAME}" -n "${WEBHOOK_NS}" \
     --subresource=status --type=merge \
-    -p "{\"status\":{\"inventory\":{\"entries\":[{\"id\":\"${TEST_NS}_managed-cm__ConfigMap\",\"v\":\"v1\"}]}}}" >/dev/null
+    -p "{\"status\":{\"inventory\":{\"entries\":[{\"id\":\"${TEST_NS}_managed-cm__ConfigMap\",\"v\":\"v1\"},{\"id\":\"_${TEST_NS}-squat__Namespace\",\"v\":\"v1\"}]}}}" >/dev/null
 
 log "Owner Kustomization ${WEBHOOK_NS}/${OWNER_NAME} ready, inventory declares ${TEST_NS}/managed-cm"
 
@@ -494,6 +496,11 @@ metadata:
 spec:
   interval: 1h
   suspend: true
+  driftDetection:
+    mode: enabled
+    ignore:
+      - paths:
+          - /data/ignored
   chart:
     spec:
       chart: does-not-exist
@@ -518,6 +525,7 @@ metadata:
   labels:${HELM_LABELS}
 data:
   managed: "from-chart"
+  ignored: "from-chart"
 YAML
 )
 if ! kubectl apply --server-side --field-manager=helm-controller ${HELM_SA} -f "${MANIFEST}" >/dev/null 2>"${TMPDIR_TEST}/helm-setup.err"; then
@@ -580,6 +588,76 @@ YAML
 )
 run_kubectl apply -f "${MANIFEST}"
 assert_allowed "H4: an object outside the HelmRelease inventory is allowed (derived resource)"
+
+log ""
+log "--- H5: HelmRelease .spec.driftDetection.ignore waives /data/ignored (allowed_drift_ignored_field) ---"
+# Re-create helm-managed-cm as helm-controller (deleted in H3) and verify the ignored key can be edited.
+MANIFEST=$(manifest h5-setup <<YAML
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: helm-managed-cm
+  namespace: ${TEST_NS}
+  labels:${HELM_LABELS}
+data:
+  managed: "from-chart"
+  ignored: "from-chart"
+YAML
+)
+kubectl apply --server-side --field-manager=helm-controller ${HELM_SA} -f "${MANIFEST}" >/dev/null
+run_kubectl patch configmap helm-managed-cm -n "${TEST_NS}" --type=merge \
+    -p '{"data":{"ignored":"hand-edited"}}'
+assert_allowed "H5: HelmRelease.spec.driftDetection.ignore waives edit to /data/ignored"
+
+log ""
+log "--- E14: reconcile: disabled introduced directly is blocked; Git-applied bypasses ---"
+MANIFEST=$(manifest e14-setup <<YAML
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reconcile-cm
+  namespace: ${TEST_NS}
+  labels:${FLUX_LABELS}
+data:
+  key: "from-git"
+YAML
+)
+kubectl apply --server-side --field-manager=kustomize-controller ${FLUX_SA} -f "${MANIFEST}" >/dev/null
+run_kubectl annotate configmap reconcile-cm -n "${TEST_NS}" kustomize.toolkit.fluxcd.io/reconcile=disabled
+assert_denied "E14a: human introducing reconcile:disabled is blocked" "via Git"
+
+kubectl annotate configmap reconcile-cm -n "${TEST_NS}" kustomize.toolkit.fluxcd.io/reconcile=disabled ${FLUX_SA} >/dev/null
+run_kubectl patch configmap reconcile-cm -n "${TEST_NS}" --type=merge -p '{"data":{"key":"hand-edited"}}'
+assert_allowed "E14b: Git-applied reconcile:disabled allows manual edit"
+
+log ""
+log "--- E15: non-Flux SSA fieldManager spoofing on CREATE is blocked (denied_managed_fields_tampered) ---"
+MANIFEST=$(manifest e15 <<YAML
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spoofed-cm
+  namespace: ${TEST_NS}
+  labels:${FLUX_LABELS}
+data:
+  key: "spoofed"
+YAML
+)
+run_kubectl apply --server-side --field-manager=kustomize-controller -f "${MANIFEST}"
+assert_denied "E15: non-Flux CREATE spoofing kustomize-controller fieldManager is blocked" "spoof"
+
+log ""
+log "--- E16: cluster-scoped Namespace squat declared in inventory is blocked (denied_create_flux_labels) ---"
+MANIFEST=$(manifest e16 <<YAML
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${TEST_NS}-squat
+  labels:${FLUX_LABELS}
+YAML
+)
+run_kubectl apply -f "${MANIFEST}"
+assert_denied "E16: squatting a Flux-inventory cluster-scoped Namespace is blocked" "Flux inventory"
 
 # ---------------------------------------------------------------------------
 # Summary

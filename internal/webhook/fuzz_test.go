@@ -17,11 +17,20 @@ limitations under the License.
 package webhook
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"testing"
 
+	"github.com/go-logr/logr"
+	admissionv1 "k8s.io/api/admission/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 )
 
 // Fuzz_extractMetadata feeds arbitrary bytes to the admission-object metadata
@@ -98,5 +107,97 @@ func Fuzz_jsonPointerToPath(f *testing.F) {
 
 	f.Fuzz(func(_ *testing.T, ptr string) {
 		_, _ = jsonPointerToPath(ptr)
+	})
+}
+
+// Fuzz_IgnoreRules exercises rule parsing and selector/pointer evaluation on
+// arbitrary JSON owner payloads; malformed inputs must fail closed cleanly
+// without panicking.
+func Fuzz_IgnoreRules(f *testing.F) {
+	f.Add([]byte(`{"spec":{"ignore":[{"paths":["/spec/replicas"],"target":{"kind":"Deployment","labelSelector":"app=web"}}]}}`), "Deployment", "web", "default")
+	f.Add([]byte(`{"spec":{"driftDetection":{"ignore":[{"paths":["/spec/replicas"],"target":{"name":"web.*"}}]}}}`), "Deployment", "web", "default")
+	f.Add([]byte(`{"spec":{"ignore":[{"paths":["bad"],"target":"invalid"}]}}`), "Pod", "p", "ns")
+
+	f.Fuzz(func(_ *testing.T, ownerRaw []byte, kind, name, ns string) {
+		u := &unstructured.Unstructured{}
+		if json.Unmarshal(ownerRaw, &u.Object) != nil {
+			return
+		}
+		for _, managedBy := range []string{ManagedByKustomization, ManagedByHelmRelease} {
+			rules, err := parseOwnerIgnoreRules(u, managedBy)
+			if err != nil {
+				continue
+			}
+			_, _ = ignoreSetForObject(rules, schema.GroupVersionKind{Kind: kind}, name, ns, map[string]string{"app": "web"}, nil)
+		}
+	})
+}
+
+// Fuzz_GetConflictingFields exercises the hierarchy-aware fieldpath set
+// algebra against arbitrary FieldsV1 documents.
+func Fuzz_GetConflictingFields(f *testing.F) {
+	f.Add([]byte(`{"f:spec":{"f:replicas":{}}}`), []byte(`{"f:spec":{"f:template":{}}}`))
+	f.Add([]byte(`{"f:spec":{"f:template":{"f:spec":{"f:containers":{}}}}}`), []byte(realisticContainersFieldsV1))
+	f.Add([]byte(`{}`), []byte(`{}`))
+
+	f.Fuzz(func(_ *testing.T, modRaw, fluxRaw []byte) {
+		mod := &fieldpath.Set{}
+		flux := &fieldpath.Set{}
+		if mod.FromJSON(bytes.NewReader(modRaw)) != nil || flux.FromJSON(bytes.NewReader(fluxRaw)) != nil {
+			return
+		}
+		_ = GetConflictingFields(mod, flux)
+		_ = WaiveIgnoredConflicts(mod, flux)
+	})
+}
+
+// Fuzz_StripOwnerForCache feeds arbitrary unstructured JSON through the cache
+// diet transform; it must never panic or mutate the caller's metadata map.
+func Fuzz_StripOwnerForCache(f *testing.F) {
+	f.Add([]byte(`{"apiVersion":"kustomize.toolkit.fluxcd.io/v1","kind":"Kustomization",` +
+		`"metadata":{"name":"a","annotations":{"k":"v"},"managedFields":[]},` +
+		`"spec":{"serviceAccountName":"sa","path":"./big"},` +
+		`"status":{"inventory":{"entries":[]}}}`))
+	f.Add([]byte(`{"metadata":"not-a-map"}`))
+	f.Add([]byte(`{}`))
+
+	f.Fuzz(func(_ *testing.T, raw []byte) {
+		u := &unstructured.Unstructured{}
+		if json.Unmarshal(raw, &u.Object) != nil {
+			return
+		}
+		_, _ = StripOwnerForCache(u)
+	})
+}
+
+// Fuzz_Handle drives the full admission handler with arbitrary UPDATE/CREATE/DELETE
+// payloads and user identities; it must never panic.
+func Fuzz_Handle(f *testing.F) {
+	validOld := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:1.0", 1)
+	validNew := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:2.0", 1)
+	f.Add(uint8(0), validOld, validNew, "admin@example.com", "default", "web", "Deployment")
+	f.Add(uint8(1), validOld, validNew, "system:serviceaccount:flux-system:kustomize-controller", "default", "web", "Deployment")
+	f.Add(uint8(2), validOld, []byte(`{}`), "admin@example.com", "default", "web", "Deployment")
+
+	ops := []admissionv1.Operation{admissionv1.Create, admissionv1.Update, admissionv1.Delete}
+	h := &DriftPreventionHandler{
+		Log:           logr.Discard(),
+		FluxNamespace: "flux-system",
+	}
+
+	f.Fuzz(func(_ *testing.T, opIdx uint8, oldRaw, newRaw []byte, user, ns, name, kind string) {
+		req := admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				UID:       "fuzz-uid",
+				Operation: ops[int(opIdx)%len(ops)],
+				Namespace: ns,
+				Name:      name,
+				Kind:      metav1.GroupVersionKind{Kind: kind},
+				Object:    runtime.RawExtension{Raw: newRaw},
+				OldObject: runtime.RawExtension{Raw: oldRaw},
+				UserInfo:  authenticationv1.UserInfo{Username: user},
+			},
+		}
+		_ = h.Handle(context.Background(), req)
 	})
 }
