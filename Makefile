@@ -17,10 +17,10 @@ FUZZ_TIME ?= 20s
 # Third-party manifests vendored under e2e/ so `make test-e2e` runs offline
 # straight after a clone. Refresh them with `make e2e-vendor`.
 CERT_MANAGER_VERSION ?= v1.21.3
-PROMETHEUS_OPERATOR_VERSION ?= v0.95.1
+PROMETHEUS_OPERATOR_VERSION ?= v0.95.2
 # Flux itself, so the e2e suite exercises the owner-inventory paths against real
 # Kustomization/HelmRelease CRDs rather than a cluster where they do not exist.
-FLUX_VERSION ?= v2.10.0
+FLUX_VERSION ?= v2.10.1
 # podinfo, used as a realistic workload in the enforce tests: its Deployment
 # declares no .spec.replicas and it ships an HPA, so the Flux-owns-template /
 # autoscaler-owns-replicas case is testable without inventing a workload.
