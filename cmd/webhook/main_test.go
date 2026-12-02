@@ -314,3 +314,29 @@ func TestConfigureWebhookTLS(t *testing.T) {
 		t.Error("expected explicit AEAD cipher suites")
 	}
 }
+
+func TestGetEnvInt32(t *testing.T) {
+	tests := []struct {
+		name         string
+		envValue     string
+		defaultValue int32
+		want         int32
+		wantErr      bool
+	}{
+		{"empty uses default", "", 443, 443, false},
+		{"valid int parses", "8443", 443, 8443, false},
+		{"invalid errors", "not-an-int", 443, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TEST_INT32_VAR", tt.envValue)
+			got, err := getEnvInt32("TEST_INT32_VAR", tt.defaultValue)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("getEnvInt32() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("getEnvInt32() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}

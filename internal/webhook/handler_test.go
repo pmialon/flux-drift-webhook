@@ -2333,3 +2333,21 @@ func TestHandle_FluxAdoptionAndCrossControllerHandOff(t *testing.T) {
 		}
 	})
 }
+
+func TestHandle_DynamicExcludedNamespaces(t *testing.T) {
+	handler := newTestHandler()
+	handler.ExcludedNamespaces = config.BuildExcludedNamespaces("custom-flux", []string{"ci-preview"})
+
+	for _, ns := range []string{"custom-flux", "ci-preview"} {
+		t.Run("excludes "+ns, func(t *testing.T) {
+			oldRaw := buildTestJSON(fluxKustomizeLabels, nil, fluxKustomizeManagedFields(), nil)
+			req := createAdmissionRequest(admissionv1.Delete, runtime.RawExtension{}, ns, "test-pod")
+			req.OldObject = runtime.RawExtension{Raw: oldRaw}
+			req.UserInfo = adminUser()
+
+			if got := recordedDecision(t, handler, req); got != ReasonAllowedNamespaceFilter {
+				t.Errorf("namespace %q decision = %q, want %q", ns, got, ReasonAllowedNamespaceFilter)
+			}
+		})
+	}
+}

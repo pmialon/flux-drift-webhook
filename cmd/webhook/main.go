@@ -33,9 +33,11 @@ import (
 	"github.com/go-logr/logr"
 	flag "github.com/spf13/pflag"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -82,6 +84,9 @@ func main() {
 		extraExcludedNamespaces string
 		enablePprof             bool
 		defaultReconcilerSA     string
+		webhookServiceName      string
+		webhookServicePort      int32
+		certManagerInjectCAFrom string
 
 		leaderElectionOptions leaderelection.Options
 		loggerOptions         logger.Options
@@ -95,6 +100,11 @@ func main() {
 		os.Exit(1)
 	}
 	enablePprofDefault, err := getEnvBool("ENABLE_PPROF", false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	webhookServicePortDefault, err := getEnvInt32("WEBHOOK_SERVICE_PORT", 443)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -136,6 +146,12 @@ func main() {
 		"CSV of fallback reconciler service account names accepted in the owning "+
 			"Kustomization/HelmRelease namespace when .spec.serviceAccountName is unset "+
 			"or the owner is unreadable; set to empty string to disable fallback")
+	flag.StringVar(&webhookServiceName, "webhook-service-name", getEnv("WEBHOOK_SERVICE_NAME", "flux-drift-webhook"),
+		"Name of the backing Kubernetes Service referenced by the ValidatingWebhookConfiguration")
+	flag.Int32Var(&webhookServicePort, "webhook-service-port", webhookServicePortDefault,
+		"Port of the backing Kubernetes Service referenced by the ValidatingWebhookConfiguration (1-65535)")
+	flag.StringVar(&certManagerInjectCAFrom, "cert-manager-inject-ca-from", getEnv("CERT_MANAGER_INJECT_CA_FROM", ""),
+		"Optional cert-manager.io/inject-ca-from annotation (<namespace>/<certificate>) applied to the VWC so recreated VWCs self-heal their caBundle")
 
 	leaderElectionOptions.BindFlags(flag.CommandLine)
 	loggerOptions.BindFlags(flag.CommandLine)
@@ -175,6 +191,22 @@ func main() {
 		log.Error(nil, "invalid --webhook-timeout: must be between 1 and 30 seconds", "value", webhookTimeout)
 		os.Exit(1)
 	}
+	if vwcResyncInterval <= 0 {
+		log.Error(nil, "invalid --vwc-resync-interval: must be positive", "value", vwcResyncInterval)
+		os.Exit(1)
+	}
+	if namespaceFetchTimeout <= 0 {
+		log.Error(nil, "invalid --namespace-fetch-timeout: must be positive", "value", namespaceFetchTimeout)
+		os.Exit(1)
+	}
+	if webhookServicePort < 1 || webhookServicePort > 65535 {
+		log.Error(nil, "invalid --webhook-service-port: must be between 1 and 65535", "value", webhookServicePort)
+		os.Exit(1)
+	}
+	if strings.TrimSpace(webhookServiceName) == "" {
+		log.Error(nil, "invalid --webhook-service-name: must be non-empty")
+		os.Exit(1)
+	}
 
 	log.Info("starting flux-drift-webhook",
 		"auditOnly", auditOnly,
@@ -193,6 +225,18 @@ func main() {
 		metricsOptions.ExtraHandlers = pprof.GetHandlers()
 	}
 
+	cacheOpts := webhookhandler.CacheOptions()
+	// Scope the ValidatingWebhookConfiguration informer to the single managed
+	// VWC by name. Kept outside webhookhandler.CacheOptions so that helper
+	// stays free of ByObject entries (which are REST-mapped eagerly and would
+	// fail on clusters missing optional CRDs). admissionregistration.k8s.io/v1
+	// is a built-in GA group always present on Kubernetes 1.30+.
+	cacheOpts.ByObject = map[client.Object]cache.ByObject{
+		&admissionregistrationv1.ValidatingWebhookConfiguration{}: {
+			Field: fields.OneTermEqualSelector("metadata.name", webhookName),
+		},
+	}
+
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme: scheme,
 		// Serve unstructured reads (owning Kustomization/HelmRelease lookups)
@@ -203,7 +247,7 @@ func main() {
 		// handler reads (owners stripped to three fields, namespaces
 		// metadata-only, managedFields dropped everywhere). See
 		// webhookhandler.CacheOptions and the "Resource sizing" README section.
-		Cache:                  webhookhandler.CacheOptions(),
+		Cache:                  cacheOpts,
 		Metrics:                metricsOptions,
 		HealthProbeBindAddress: healthAddr,
 		WebhookServer: webhook.NewServer(webhook.Options{
@@ -239,6 +283,9 @@ func main() {
 		reconcilerFallbackSAs = []string{}
 	}
 
+	extraExcluded := splitCSV(extraExcludedNamespaces)
+	effectiveExcludedNamespaces := config.BuildExcludedNamespaces(fluxNamespace, extraExcluded)
+
 	handler := &webhookhandler.DriftPreventionHandler{
 		Log:                   log.WithName("webhook"),
 		FluxNamespace:         fluxNamespace,
@@ -250,6 +297,7 @@ func main() {
 		Client:                mgr.GetClient(),
 		SystemControllerSAs:   effectiveSystemSAs,
 		ReconcilerFallbackSAs: reconcilerFallbackSAs,
+		ExcludedNamespaces:    effectiveExcludedNamespaces,
 	}
 
 	mgr.GetWebhookServer().Register(config.WebhookPath, &webhook.Admission{Handler: handler})
@@ -269,12 +317,14 @@ func main() {
 		EventRecorder:           eventRecorder,
 		WebhookName:             webhookName,
 		WebhookNamespace:        fluxNamespace,
-		WebhookService:          "flux-drift-webhook",
+		WebhookService:          webhookServiceName,
+		WebhookServicePort:      webhookServicePort,
 		WebhookPath:             config.WebhookPath,
+		CertManagerInjectCAFrom: certManagerInjectCAFrom,
 		ResyncInterval:          vwcResyncInterval,
 		FailurePolicy:           vwcFailurePolicy,
 		TimeoutSeconds:          webhookTimeout,
-		ExtraExcludedNamespaces: splitCSV(extraExcludedNamespaces),
+		ExtraExcludedNamespaces: extraExcluded,
 	}).SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to setup webhook config controller")
 		os.Exit(1)
@@ -482,6 +532,18 @@ func getEnvBool(key string, defaultValue bool) (bool, error) {
 		return false, fmt.Errorf("invalid boolean %q for %s: %w", v, key, err)
 	}
 	return b, nil
+}
+
+func getEnvInt32(key string, defaultValue int32) (int32, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultValue, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer %q for %s: %w", v, key, err)
+	}
+	return int32(n), nil
 }
 
 // configureWebhookTLS enforces TLS 1.2+ with modern AEAD ECDHE cipher suites

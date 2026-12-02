@@ -27,10 +27,10 @@ helm install flux-drift-webhook \
 
 > The release **must** run in the Flux namespace (`flux-system` by default): `--flux-namespace`
 > also selects which namespace's service accounts count as Flux controllers, so an install
-> elsewhere would make the webhook deny kustomize-/helm-controller in enforce mode. The chart now
+> elsewhere would make the webhook deny kustomize-/helm-controller in enforce mode. The chart
 > **refuses to render** when the release namespace differs from `config.fluxNamespace`
-> (default `flux-system`). The controller's webhook Service name is pinned to
-> `flux-drift-webhook`; do not change `service.name`.
+> (default `flux-system`). Custom `service.name` / `fullnameOverride` and `service.port`
+> values are forwarded automatically to `--webhook-service-name` and `--webhook-service-port`.
 
 Audit-only (log without blocking):
 

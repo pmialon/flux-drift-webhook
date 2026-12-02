@@ -66,6 +66,11 @@ type DriftPreventionHandler struct {
 	// config.FluxReconcilerServiceAccounts(); set to a non-nil empty slice
 	// ([]string{}) to disable the fallback entirely.
 	ReconcilerFallbackSAs []string
+	// ExcludedNamespaces lists namespaces skipped by the admission handler
+	// (aligned with the VWC namespaceSelector built by
+	// config.BuildExcludedNamespaces). When empty, falls back to
+	// config.ExcludedNamespaces().
+	ExcludedNamespaces []string
 }
 
 // Handle evaluates an admission request and allows or denies it according to
@@ -150,7 +155,7 @@ func (h *DriftPreventionHandler) checkNamespaceScope(
 	// against the request payload instead of querying the cache.
 	if req.Operation == admissionv1.Create && req.Kind.Group == "" && req.Kind.Kind == kindNamespace {
 		nsName := cmp.Or(req.Name, req.Namespace)
-		if slices.Contains(config.ExcludedNamespaces(), nsName) {
+		if slices.Contains(h.excludedNamespaces(), nsName) {
 			h.Metrics.RecordRequest(string(req.Operation), ReasonAllowedNamespaceFilter)
 			return true, admission.Allowed("namespace not in webhook scope")
 		}
@@ -1049,7 +1054,7 @@ func (h *DriftPreventionHandler) shouldProcessNamespace(ctx context.Context, nam
 		return true, nil
 	}
 
-	if slices.Contains(config.ExcludedNamespaces(), namespace) {
+	if slices.Contains(h.excludedNamespaces(), namespace) {
 		return false, nil
 	}
 
@@ -1069,6 +1074,13 @@ func (h *DriftPreventionHandler) shouldProcessNamespace(ctx context.Context, nam
 	}
 
 	return h.namespaceLabelsMatch(ns.Labels), nil
+}
+
+func (h *DriftPreventionHandler) excludedNamespaces() []string {
+	if len(h.ExcludedNamespaces) > 0 {
+		return h.ExcludedNamespaces
+	}
+	return config.ExcludedNamespaces()
 }
 
 func (h *DriftPreventionHandler) namespaceLabelsMatch(labels map[string]string) bool {

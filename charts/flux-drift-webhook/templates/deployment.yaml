@@ -109,6 +109,16 @@ spec:
             {{- with .Values.webhook.extraExcludedNamespaces }}
             - --extra-excluded-namespaces={{ join "," . }}
             {{- end }}
+            {{- $svcName := include "flux-drift-webhook.serviceName" . }}
+            {{- if ne $svcName "flux-drift-webhook" }}
+            - --webhook-service-name={{ $svcName }}
+            {{- end }}
+            {{- if ne (int .Values.service.port) 443 }}
+            - --webhook-service-port={{ .Values.service.port }}
+            {{- end }}
+            {{- if .Values.certManager.enabled }}
+            - --cert-manager-inject-ca-from={{ .Release.Namespace }}/{{ include "flux-drift-webhook.certName" . }}
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

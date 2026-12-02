@@ -128,6 +128,25 @@ func FluxReconcilerServiceAccounts() []string { return slices.Clone(fluxReconcil
 // ExcludedNamespaces returns a copy of the namespaces excluded from drift prevention.
 func ExcludedNamespaces() []string { return slices.Clone(excludedNamespaces) }
 
+// BuildExcludedNamespaces returns the effective list of namespaces excluded
+// from webhook interception: the control-plane trio (kube-system, kube-public,
+// kube-node-lease), followed by webhookNamespace (when non-empty and not
+// already present), followed by any deduplicated extras in order. Keeping a
+// single shared implementation guarantees that the ValidatingWebhookConfiguration
+// namespaceSelector and the in-handler filter always agree.
+func BuildExcludedNamespaces(webhookNamespace string, extras []string) []string {
+	excluded := []string{"kube-system", "kube-public", "kube-node-lease"}
+	if webhookNamespace != "" && !slices.Contains(excluded, webhookNamespace) {
+		excluded = append(excluded, webhookNamespace)
+	}
+	for _, ns := range extras {
+		if ns != "" && !slices.Contains(excluded, ns) {
+			excluded = append(excluded, ns)
+		}
+	}
+	return excluded
+}
+
 // ExcludedGroups returns a copy of the API groups excluded from the webhook rules.
 func ExcludedGroups() []string { return slices.Clone(excludedGroups) }
 
