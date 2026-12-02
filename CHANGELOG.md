@@ -9,6 +9,20 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 Nothing yet.
 
+## [0.3.3] - 2026-12-02
+
+Maintenance release: dependency and toolchain refresh clearing the Go stdlib
+CVE (`GO-2026-6859`) surfaced by `govulncheck`.
+
+### Changed
+
+- Go 1.27.4, controller-runtime v0.25.3, `k8s.io/*` v0.37.3,
+  `fluxcd/pkg/runtime` v0.124.0, `golang.org/x/net` v0.63.0 (closes #52,
+  #53, #54, #55).
+- CI: GitHub Actions (`actions/setup-go` v7.1.0, `sigstore/cosign-installer`
+  v4.1.4, `anchore/sbom-action` v0.24.4) and Docker base image bumps
+  (`golang:1.27.4-alpine`, `gcr.io/distroless/static:nonroot`).
+
 ## [0.3.2] - 2026-11-06
 
 Maintenance release: dependency and toolchain refresh clearing the Go stdlib
@@ -151,7 +165,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/pmialon/flux-drift-webhook/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pmialon/flux-drift-webhook/compare/v0.2.0...v0.3.0
