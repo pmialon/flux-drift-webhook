@@ -16,13 +16,17 @@ The webhook protects resources cluster-wide via a static wildcard rule + CEL `ma
 flux-drift-webhook/
 ├── cmd/webhook/main.go                 # Entry point (fluxcd/pkg/runtime option structs + controller-runtime)
 ├── internal/
-│   ├── config/config.go                # Constants (labels, annotations, ports, namespace exclusions)
+│   ├── config/
+│   │   ├── config.go                   # Constants (labels, annotations, ports, namespace exclusions)
+│   │   └── config_test.go              # Accessor clone-immutability & BuildExcludedNamespaces unit tests
 │   ├── controller/
 │   │   ├── webhook_config.go                       # Controller updating ValidatingWebhookConfiguration
 │   │   ├── suite_test.go                           # envtest suite bootstrap (build tag: integration)
 │   │   ├── webhook_config_integration_test.go      # envtest VWC SSA + CEL integration tests
 │   │   └── webhook_admission_integration_test.go   # envtest live TLS AdmissionReview integration tests
-│   ├── metrics/metrics.go              # Prometheus metrics
+│   ├── metrics/
+│   │   ├── metrics.go                  # Prometheus metrics
+│   │   └── alerts_test.go              # PrometheusRule metric-reference & Helm parity contract tests
 │   └── webhook/
 │       ├── handler.go                  # Main admission logic
 │       ├── fields.go                   # SSA managedFields extraction and diff
@@ -38,6 +42,9 @@ flux-drift-webhook/
 │   └── overlays/
 │       ├── dev/                        # Audit-only mode
 │       └── prod/                       # Enforce mode
+├── hack/
+│   ├── boilerplate.go.txt              # Apache-2.0 header template (enforced by goheader)
+│   └── test-helm-chart.sh              # Positive + negative Helm chart & JSON schema test suite
 ├── e2e/
 │   ├── run-e2e.sh                      # E2E test script (kind: audit, enforce, Helm install + helm test)
 │   ├── test-webhook.sh                 # Integration tests against live webhook (audit mode)
@@ -156,7 +163,7 @@ For UPDATE operations, the webhook uses **Server-Side Apply (SSA) managedFields*
 
 The management gate evaluates the **old** object's labels first on UPDATE (falling back to the new labels only for initial adoption of an unlabelled object): stripping or swapping the Flux ownership labels in a non-Flux UPDATE is always denied (`denied_update_flux_managed_fields`), even when `.spec.ignore` covers broad paths such as `/metadata/labels` or `""`.
 
-7. **WAIVE** conflicting fields excluded from drift detection by the owning Kustomization's `.spec.ignore` (Flux v2.9 DriftIgnoreRules). Flux keeps managedFields ownership of a sole-owned ignored field (`driftAdopt`), so step 5 would still deny an edit to it even though Flux itself no longer corrects it. See the `allowed_drift_ignored_field` bypass (3c) below. The same ignore set is applied to the step-6 tampering check so a legitimate ignored-field edit (which transfers that field out of Flux's managedFields) is not mistaken for tampering.
+7. **WAIVE** conflicting fields excluded from drift detection by the owning Kustomization's `.spec.ignore` (Flux v2.9 DriftIgnoreRules) or the owning HelmRelease's `.spec.driftDetection.ignore`. Flux keeps managedFields ownership of a sole-owned ignored field (`driftAdopt`), so step 5 would still deny an edit to it even though Flux itself no longer corrects it. See the `allowed_drift_ignored_field` bypass (3c) below. The same ignore set is applied to the step-6 tampering check so a legitimate ignored-field edit (which transfers that field out of Flux's managedFields) is not mistaken for tampering.
 
 **Example:**
 ```
@@ -294,7 +301,7 @@ Flags marked with `env:` can also be set via environment variables. CLI flags ta
 - `allowed_namespace_terminating` — DELETE while the parent namespace is terminating (cascade teardown by the namespace-controller)
 - `allowed_no_flux_managed_fields` — no Flux SSA managed fields found (UPDATE, and DELETE of an inherited-label resource not applied by Flux)
 - `allowed_no_field_conflict` — modified fields do not overlap with Flux-managed fields
-- `allowed_drift_ignored_field` — UPDATE whose conflicting fields are all covered by the owning Kustomization's `.spec.ignore` (Flux DriftIgnoreRules); Flux excludes them from drift detection, so the edit is allowed
+- `allowed_drift_ignored_field` — UPDATE whose conflicting fields are all covered by the owning Kustomization's `.spec.ignore` or HelmRelease's `.spec.driftDetection.ignore`; Flux excludes them from drift detection, so the edit is allowed
 - `allowed_owned_resource` — CREATE of an object with a controller `ownerReference` (Flux labels inherited from its parent)
 - `allowed_system_controller` — CREATE by a recognised control-plane controller (e.g. endpoint/endpointslice controllers), or DELETE of a Flux-applied resource by one (GC cascade, Job TTL/CronJob cleanup)
 - `allowed_not_in_owner_inventory` — CREATE of an object whose id is absent from the owning Kustomization/HelmRelease `.status.inventory` (Flux labels inherited from a parent, e.g. an operator-derived resource)
@@ -340,17 +347,20 @@ For the integration suite, `setup-envtest` provides the envtest assets (`ENVTEST
 
 | File | Coverage |
 |------|----------|
-| `internal/webhook/handler_test.go` | All decision paths: not-managed, Flux controller (own + wrong), bypass annotation (valid + single-step attack + never on CREATE + introduction denied), `reconcile: disabled` (UPDATE/DELETE allow, Helm not honoured, introduction denied), deletion in progress, namespace-teardown cascade (terminating allow, active deny, fail-closed helper), CREATE (inventory veto incl. forged ownerReference and system-controller, not-in-inventory allow, empty/unreadable inventory fail-closed with distinct reason, RBAC colon ids, owned-resource/system-controller heuristics), DELETE deny (genuinely Flux-applied) + cluster-scoped (ClusterRole, Namespace), UPDATE protection with realistic apiserver-shaped fieldsV1 (container-image drift denied, HPA replicas allowed, label-strip denied, managedFields wipe denied), audit-only mode, fail-closed error paths, HelmRelease label paths, sub-resource allow, excluded-group allow on CREATE/UPDATE/DELETE plus the counterpart proving other groups stay guarded, non-SA `system:apiserver` DELETE allow, `CachedObjectTypes` pre-warm list (`TestCachedObjectTypes`, pinned to what the handler reads through the cache, namespaces as `PartialObjectMetadata`), UPDATE `.spec.ignore` waiver (exact-path/label-selector/list-path waived; target mismatch/array-index-path/owner-unreadable/Helm-owner denied; ignore cannot disarm ownership of other fields) |
-| `internal/webhook/fields_test.go` | SSA managedFields extraction, value-based field diff, hierarchy-aware conflict detection (keyed-list ancestor/descendant overlap, disjoint and sibling non-conflicts), concurrent kustomize + helm managers (union of fields), `WaiveIgnoredConflicts` set algebra (exact/descendant waived, ancestor not waived, nil operands) |
-| `internal/webhook/ignore_test.go` | `.spec.ignore` parsing (`parseIgnoreRules`), RFC 6901 JSON-pointer conversion (`jsonPointerToPath` escaping/root/error), full target-Selector matching (`ruleMatchesObject` anchored gvk/name/ns regexes, label/annotation selectors, invalid-input errors), `ignoreSetForObject` (target filtering, fail-closed) |
-| `internal/webhook/auth_test.go` | Service account identity parsing (`IsFluxController` 11 edge cases; `IsSystemController` control-plane allow-list incl. configurable entry, non-SA full usernames `system:apiserver`/`system:kube-controller-manager`, the non-`system:` spoof guard, and its inverse: an SA in a namespace named `system` cannot spoof a full-username entry) |
-| `internal/webhook/labels_test.go` | Flux label detection, bypass annotation check |
-| `internal/webhook/cache_test.go` | Cache diet: `StripOwnerForCache` (fat Kustomization → three read fields; sparse owners; tombstone passthrough), `CacheOptions` behavioral (owners stripped, non-owners keep payload minus managedFields, `ByObject` must stay empty — REST-mapped at construction, fails on absent CRDs), metadata-only namespace `Get` against the fake client |
-| `internal/webhook/contract_test.go` | The decision-label contract (`TestDecisionLabelContract`): one `Handle` fixture per reason in `AllDecisionReasons`, asserting the exact label recorded on `requests_total`; bidirectional (undocumented reason or fixture-less reason both fail); `denied_parse_error` pinned at the `parseAndDiff` level (unreachable through `Handle` by construction) |
-| `internal/webhook/bench_test.go` | Hot-path benchmarks: `ComputeFieldDiff` (realistic Deployment + 1000-entry keyed list), `GetConflictingFields`, full `Handle` UPDATE — an accidental quadratic shows up in benchstat instead of production latency |
-| `internal/controller/webhook_config_test.go` | VWC reconciliation (single wildcard rule + match conditions on both entries), safety-critical fields applied on both entries (`failurePolicy: Ignore`, `timeoutSeconds: 3`, `matchPolicy: Equivalent`, system-namespace `namespaceSelector` in manifest order), `ConfigUpdated` event (and no spurious `ConfigRecreated` in steady state), from-scratch recreation (`ConfigRecreated` Warning + fail-open defaults), `excludedNamespaces` (append/dedup/order), `wildcardRules` shape (`*`/`*`/`*` + AllScopes + CUD), `matchConditions` (one condition per excluded group on **both** entries, admission group covered) |
-| `internal/metrics/metrics_test.go` | Metrics registration, counter recording |
-| `cmd/webhook/main_test.go` | `getEnv`, `getEnvDuration`, `getEnvBool`, `getEnvInt32`, `getEnvAllowEmpty`, `mergeSystemControllerSAs`, `resyncIntervalDefault`, `parseFailurePolicy`, `splitCSV`, `configureWebhookTLS`, `validateOptions`, `buildEffectiveExcludedNamespaces`, `TestCachesSyncedCheck`, `TestCachesSyncedNeedLeaderElection`, and `TestShutdownGateAndDrainingContext` |
+| `internal/config/config_test.go` | Slice-clone immutability on all package accessors (`FluxServiceAccounts`, `FluxReconcilerServiceAccounts`, `ExcludedNamespaces`, `ExcludedGroups`, `DefaultSystemControllerServiceAccounts`) and `BuildExcludedNamespaces` ordering & deduplication |
+| `internal/webhook/handler_test.go` | All decision paths: not-managed, Flux controller (own + wrong + adoption/hand-off + non-reconciling controllers), bypass annotation (valid + single-step attack + never on CREATE + introduction denied), `reconcile: disabled` (UPDATE/DELETE allow, Helm not honoured, introduction denied), deletion in progress, namespace-teardown cascade, CREATE (inventory veto incl. forged ownerReference & system-controller, not-in-inventory allow, empty/unreadable inventory fail-closed, RBAC colon ids, Namespace inventory id, owned-resource/system-controller heuristics, spoofed Flux `fieldManager` denied), DELETE deny + cluster-scoped (ClusterRole, Namespace), UPDATE protection (container-image drift denied, HPA replicas allowed, label-strip/swap denied even with `.spec.ignore`, managedFields wipe/expansion/spoof denied, `int64 > 2^53` exact diff, Helm `Operation: Update`), `DryRun` metrics suppression & `--allow-dry-run`, audit-only mode, fail-closed error paths, sub-resource & excluded-group allows, dynamic `ExcludedNamespaces`, `CachedObjectTypes`, UPDATE `.spec.ignore` & `HelmRelease.spec.driftDetection.ignore` waivers |
+| `internal/webhook/fields_test.go` | SSA managedFields extraction (`Apply` + Helm `Update`), value-based field diff (`maxDiffDepth` fail-closed, exact `int64`), hierarchy-aware conflict detection, `HasFluxApplyManager`, `CheckFluxManagedFieldsTampering`, concurrent kustomize + helm managers, `WaiveIgnoredConflicts` set algebra |
+| `internal/webhook/ignore_test.go` | `parseIgnoreRules` & `parseOwnerIgnoreRules` (Kustomization `.spec.ignore` & HelmRelease `.spec.driftDetection.ignore`, fail-closed on mistyped fields), RFC 6901 JSON-pointer conversion (`jsonPointerToPath`), full target-Selector matching (`ruleMatchesObject` with bounded regex cache), `ignoreSetForObject` |
+| `internal/webhook/auth_test.go` | Service account identity parsing (`IsFluxController`, `IsOwningFluxController`, `IsSystemController` control-plane allow-list incl. configurable entries, non-SA full usernames `system:apiserver`/`system:kube-controller-manager`, reserved-prefix spoof guards) |
+| `internal/webhook/labels_test.go` | Flux label detection (`GetFluxManagementInfo`, `GetAllFluxManagementInfos`), bypass annotation & `reconcile: disabled` checks |
+| `internal/webhook/cache_test.go` | Cache diet: `StripOwnerForCache` (non-mutating, keeps `.spec.serviceAccountName`/`.spec.ignore`/`.spec.driftDetection`/`.status.inventory`, drops annotations & managedFields), `CacheOptions` behavioral (`ByObject` must stay empty), metadata-only namespace `Get` |
+| `internal/webhook/contract_test.go` | The 26-reason decision-label contract (`TestDecisionLabelContract`): bidirectional fixture check against `AllDecisionReasons` |
+| `internal/webhook/bench_test.go` | Hot-path benchmarks: `ComputeFieldDiff` (realistic Deployment + 1000-entry keyed list), `GetConflictingFields`, full `Handle` UPDATE |
+| `internal/controller/webhook_config_test.go` | VWC reconciliation (single wildcard rule + CEL match conditions + safety-critical defaults on both entries), `ConfigUpdated`/`ConfigRecreated`/`ConfigUpdateFailed` events (plain & annotated recreation), `Get`/`Apply` error propagation, `vwcNeedsReconcile` semantic predicate, `SetupWithManager`, custom service/port/CA gauges, dedicated `WebhookNamespace` + `FluxNamespace` exclusion order |
+| `internal/metrics/metrics_test.go` | `NewMetrics` & `NewMetricsWithRegistry` (`-count=2` safe), counters/gauges/timers, label cardinality sanitization (`sanitizeOperation`, `sanitizeKind`), nil-receiver safety |
+| `internal/metrics/alerts_test.go` | `PrometheusRule` alert contract (`TestPrometheusRuleAlertContract`): validates all 7 alerts in `deploy/base`, verifies every referenced `flux_drift_webhook_*` metric exists in registered collectors, checks severity/annotations/durations/PromQL delimiters, and asserts 1:1 parity with the Helm chart template |
+| `cmd/webhook/main_test.go` | `formatVersion`, `parseOptionsFrom` (defaults, explicit flags, env overrides, deprecated `--discovery-interval` precedence, malformed env/flag errors), 100% `validateOptions`, `registerReadinessGates`, `warmInformerCaches`, `shutdownGate`/`newDrainingContext`, `cachesSynced`, `buildEffectiveExcludedNamespaces`, `mergeSystemControllerSAs`, `configureWebhookTLS`, and `getEnv*` helpers |
+| `hack/test-helm-chart.sh` | Automated Helm chart suite (wired into `make verify-manifests` and CI `helm`): `helm lint`, 12 positive `kubeconform` renders (default, dev/prod, BYO-TLS, ClusterIssuer, Ed25519/RSA, dedicated namespace, egress, PDB, `test-connection`), and 13 negative JSON-schema & template fail-guard assertions |
 
 ### Integration tests (envtest)
 
@@ -437,7 +447,7 @@ Run against a live cluster with the webhook in audit-only mode (`make test-webho
 
 ### E2E tests (`e2e/run-e2e.sh`)
 
-Full end-to-end (`make test-e2e`): creates a kind cluster, installs cert-manager, the Prometheus Operator `PodMonitor` and `PrometheusRule` CRDs (`deploy/base` ships a PodMonitor and a PrometheusRule, so the overlay does not apply without them) and **Flux**, deploys the webhook in audit mode, runs the integration tests above, then **switches to the prod overlay (enforce) and runs `e2e/test-enforce.sh`**.
+Full end-to-end (`make test-e2e`): creates a kind cluster, installs cert-manager, the Prometheus Operator `PodMonitor` and `PrometheusRule` CRDs (`deploy/base` ships a PodMonitor and a PrometheusRule, so the overlay does not apply without them) and **Flux**, deploys the webhook in audit mode, runs `e2e/test-webhook.sh`, switches to the prod overlay (enforce) and runs `e2e/test-enforce.sh` (`E1`–`E16`, `H1`–`H5`), and finally runs a live `helm upgrade --install` + `helm test` against the kind cluster.
 
 Two third-party manifests are **committed** under `e2e/` so the suite runs offline straight after a clone, with no manual setup:
 
@@ -464,7 +474,7 @@ Three GitHub Actions workflows live in `.github/workflows/` (all checkout steps 
 | `fuzz` | `make fuzz-smoketest` (all 8 native Go fuzz targets) |
 | `integration` | `make test-integration` (envtest against a real apiserver), matrixed over `ENVTEST_K8S_VERSION` 1.30.3 (the declared floor) and 1.37.0 |
 | `manifests` | checksum-verified `kubeconform` validation of `deploy/base` and both overlays |
-| `helm` | `helm lint -n flux-system` (default, dev, prod) plus `kubeconform` validation of default, dev/prod, BYO-TLS, and dedicated-namespace/egress renders |
+| `helm` | `./hack/test-helm-chart.sh`: `helm lint`, 12 positive `kubeconform` renders (default, dev/prod, BYO-TLS, ClusterIssuer, Ed25519/RSA, dedicated namespace, egress, PDB, `test-connection`), and 13 negative JSON-schema & render-guard tests |
 | `e2e` | checksum-verified `kustomize` + `make test-e2e` (kind cluster: audit suite, enforce suite `E1`–`E16`/`H1`–`H5`, plus live `helm upgrade --install` and `helm test`) |
 | `build` | multi-arch container image build (`linux/amd64,linux/arm64`) with GHA BuildKit cache, no push |
 

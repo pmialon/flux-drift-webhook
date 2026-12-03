@@ -19,14 +19,22 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	flag "github.com/spf13/pflag"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/pmialon/flux-drift-webhook/internal/config"
+	webhookhandler "github.com/pmialon/flux-drift-webhook/internal/webhook"
 )
 
 func TestGetEnv(t *testing.T) {
@@ -459,6 +467,43 @@ func TestValidateOptions(t *testing.T) {
 			t.Fatal("expected error for blank webhookServiceName")
 		}
 	})
+	t.Run("invalid failure policy rejected", func(t *testing.T) {
+		o := baseOpts()
+		o.failurePolicy = "Always"
+		if _, err := validateOptions(&o); err == nil {
+			t.Fatal("expected error for invalid failurePolicy")
+		}
+	})
+	t.Run("out of range webhook timeout rejected", func(t *testing.T) {
+		for _, bad := range []int32{0, 31} {
+			o := baseOpts()
+			o.webhookTimeout = bad
+			if _, err := validateOptions(&o); err == nil {
+				t.Fatalf("expected error for webhookTimeout=%d", bad)
+			}
+		}
+	})
+	t.Run("non-positive intervals rejected", func(t *testing.T) {
+		o := baseOpts()
+		o.vwcResyncInterval = 0
+		if _, err := validateOptions(&o); err == nil {
+			t.Fatal("expected error for vwcResyncInterval=0")
+		}
+		o = baseOpts()
+		o.namespaceFetchTimeout = 0
+		if _, err := validateOptions(&o); err == nil {
+			t.Fatal("expected error for namespaceFetchTimeout=0")
+		}
+	})
+	t.Run("out of range webhook service port rejected", func(t *testing.T) {
+		for _, bad := range []int32{0, 70000} {
+			o := baseOpts()
+			o.webhookServicePort = bad
+			if _, err := validateOptions(&o); err == nil {
+				t.Fatalf("expected error for webhookServicePort=%d", bad)
+			}
+		}
+	})
 }
 
 func TestBuildEffectiveExcludedNamespaces(t *testing.T) {
@@ -467,4 +512,204 @@ func TestBuildEffectiveExcludedNamespaces(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("buildEffectiveExcludedNamespaces() = %v, want %v", got, want)
 	}
+}
+
+func TestFormatVersion(t *testing.T) {
+	got := formatVersion()
+	if !strings.Contains(got, "flux-drift-webhook") || !strings.Contains(got, version) || !strings.Contains(got, commit) {
+		t.Errorf("formatVersion() = %q, want prefix + version (%q) + commit (%q)", got, version, commit)
+	}
+}
+
+func TestParseOptionsFrom_DefaultsAndFlags(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		opts, err := parseOptionsFrom(fs, nil)
+		if err != nil {
+			t.Fatalf("parseOptionsFrom() error = %v", err)
+		}
+		if opts.fluxNamespace != config.FluxNamespaceDefault || opts.webhookServicePort != 443 || opts.shutdownDelay != config.DefaultShutdownDelay {
+			t.Errorf("unexpected defaults: fluxNS=%q port=%d shutdownDelay=%v", opts.fluxNamespace, opts.webhookServicePort, opts.shutdownDelay)
+		}
+	})
+
+	t.Run("explicit flags and env overrides", func(t *testing.T) {
+		t.Setenv("WEBHOOK_NAMESPACE", "webhook-system")
+		t.Setenv("ALLOW_DRY_RUN", "true")
+		t.Setenv("DEFAULT_RECONCILER_SA", "")
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		opts, err := parseOptionsFrom(fs, []string{
+			"--version",
+			"--audit-only=true",
+			"--flux-namespace=custom-flux",
+			"--shutdown-delay=5s",
+			"--enable-pprof=true",
+			"--webhook-service-name=custom-svc",
+			"--webhook-service-port=8443",
+			"--cert-manager-inject-ca-from=webhook-system/cert",
+		})
+		if err != nil {
+			t.Fatalf("parseOptionsFrom() error = %v", err)
+		}
+		if !opts.showVersion || !opts.auditOnly || !opts.allowDryRun || !opts.enablePprof {
+			t.Errorf("boolean flags not applied: %+v", opts)
+		}
+		if opts.fluxNamespace != "custom-flux" || opts.webhookNamespace != "webhook-system" || opts.defaultReconcilerSA != "" {
+			t.Errorf("namespace/SA flags unexpected: flux=%q webhook=%q sa=%q", opts.fluxNamespace, opts.webhookNamespace, opts.defaultReconcilerSA)
+		}
+		if opts.shutdownDelay != 5*time.Second || opts.webhookServiceName != "custom-svc" || opts.webhookServicePort != 8443 {
+			t.Errorf("service/drain flags unexpected: delay=%v svc=%q port=%d", opts.shutdownDelay, opts.webhookServiceName, opts.webhookServicePort)
+		}
+	})
+
+	t.Run("discovery-interval deprecated alias precedence", func(t *testing.T) {
+		fs1 := flag.NewFlagSet("legacy-only", flag.ContinueOnError)
+		opts1, err := parseOptionsFrom(fs1, []string{"--discovery-interval=9m"})
+		if err != nil {
+			t.Fatalf("legacy-only parse error = %v", err)
+		}
+		if opts1.vwcResyncInterval != 9*time.Minute {
+			t.Errorf("legacy-only vwcResyncInterval = %v, want 9m", opts1.vwcResyncInterval)
+		}
+
+		fs2 := flag.NewFlagSet("both-set", flag.ContinueOnError)
+		opts2, err := parseOptionsFrom(fs2, []string{"--discovery-interval=9m", "--vwc-resync-interval=4m"})
+		if err != nil {
+			t.Fatalf("both-set parse error = %v", err)
+		}
+		if opts2.vwcResyncInterval != 4*time.Minute {
+			t.Errorf("explicit --vwc-resync-interval should win, got %v, want 4m", opts2.vwcResyncInterval)
+		}
+	})
+}
+
+func TestParseOptionsFrom_EnvAndFlagErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		envK string
+		envV string
+		args []string
+	}{
+		{"bad VWC_RESYNC_INTERVAL", "VWC_RESYNC_INTERVAL", "notaduration", nil},
+		{"bad ENABLE_PPROF", "ENABLE_PPROF", "notabool", nil},
+		{"bad ALLOW_DRY_RUN", "ALLOW_DRY_RUN", "notabool", nil},
+		{"bad WEBHOOK_SERVICE_PORT", "WEBHOOK_SERVICE_PORT", "notanint", nil},
+		{"bad SHUTDOWN_DELAY", "SHUTDOWN_DELAY", "notaduration", nil},
+		{"unknown CLI flag", "", "", []string{"--no-such-flag"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.envK != "" {
+				t.Setenv(tt.envK, tt.envV)
+			}
+			fs := flag.NewFlagSet(tt.name, flag.ContinueOnError)
+			if _, err := parseOptionsFrom(fs, tt.args); err == nil {
+				t.Fatalf("expected error for %s, got nil", tt.name)
+			}
+		})
+	}
+}
+
+type fakeReadyzRegistrar struct {
+	runnables []manager.Runnable
+	checks    map[string]healthz.Checker
+	addErr    error
+	failCheck string
+}
+
+func (f *fakeReadyzRegistrar) Add(r manager.Runnable) error {
+	if f.addErr != nil {
+		return f.addErr
+	}
+	f.runnables = append(f.runnables, r)
+	return nil
+}
+
+func (f *fakeReadyzRegistrar) AddReadyzCheck(name string, check healthz.Checker) error {
+	if name == f.failCheck {
+		return errors.New("boom")
+	}
+	if f.checks == nil {
+		f.checks = make(map[string]healthz.Checker)
+	}
+	f.checks[name] = check
+	return nil
+}
+
+func TestRegisterReadinessGates(t *testing.T) {
+	started := func(_ *http.Request) error { return nil }
+
+	t.Run("registers all three gates and runnable", func(t *testing.T) {
+		reg := &fakeReadyzRegistrar{}
+		gate, err := registerReadinessGates(reg, started)
+		if err != nil {
+			t.Fatalf("registerReadinessGates() error = %v", err)
+		}
+		if len(reg.runnables) != 1 {
+			t.Fatalf("registered %d runnables, want 1", len(reg.runnables))
+		}
+		for _, name := range []string{"webhook-server", "cache-sync", "shutting-down"} {
+			if _, ok := reg.checks[name]; !ok {
+				t.Errorf("missing readyz check %q", name)
+			}
+		}
+		if err := reg.checks["shutting-down"](nil); err != nil {
+			t.Errorf("shutting-down check before drain = %v, want nil", err)
+		}
+		gate.BeginDrain()
+		if err := reg.checks["shutting-down"](nil); err == nil {
+			t.Error("shutting-down check after BeginDrain = nil, want error")
+		}
+	})
+
+	t.Run("propagates registration errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			reg  fakeReadyzRegistrar
+		}{
+			{"webhook-server fail", fakeReadyzRegistrar{failCheck: "webhook-server"}},
+			{"runnable add fail", fakeReadyzRegistrar{addErr: errors.New("add failed")}},
+			{"cache-sync fail", fakeReadyzRegistrar{failCheck: "cache-sync"}},
+			{"shutting-down fail", fakeReadyzRegistrar{failCheck: "shutting-down"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := registerReadinessGates(&tc.reg, started); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+			})
+		}
+	})
+}
+
+type fakeInformerGetter struct {
+	seen []client.Object
+	err  error
+}
+
+func (f *fakeInformerGetter) GetInformer(_ context.Context, obj client.Object, _ ...cache.InformerGetOption) (cache.Informer, error) {
+	f.seen = append(f.seen, obj)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return nil, nil
+}
+
+func TestWarmInformerCaches(t *testing.T) {
+	wantCount := len(webhookhandler.CachedObjectTypes())
+
+	t.Run("registers every cached object type", func(t *testing.T) {
+		getter := &fakeInformerGetter{}
+		warmInformerCaches(context.Background(), scheme, getter, logr.Discard())
+		if len(getter.seen) != wantCount {
+			t.Errorf("warmed %d types, want %d", len(getter.seen), wantCount)
+		}
+	})
+
+	t.Run("continues gracefully when GetInformer fails", func(t *testing.T) {
+		getter := &fakeInformerGetter{err: errors.New("no matches for kind")}
+		warmInformerCaches(context.Background(), scheme, getter, logr.Discard())
+		if len(getter.seen) != wantCount {
+			t.Errorf("attempted %d types despite error, want %d", len(getter.seen), wantCount)
+		}
+	})
 }

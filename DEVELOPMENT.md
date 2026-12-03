@@ -54,14 +54,11 @@ envtest) so a tag never publishes untested code. Locally, `make ci` is the full-
 
 ## Helm chart
 A Helm chart in [`charts/flux-drift-webhook/`](charts/flux-drift-webhook) is an alternative to the
-Kustomize manifests in `deploy/`. Lint and render it locally:
+Kustomize manifests in `deploy/`. Run the full positive & negative chart verification suite (lint,
+12 positive `kubeconform` renders including dev/prod, BYO-TLS, `ClusterIssuer`, Ed25519/RSA,
+dedicated namespace, egress, and 13 negative JSON-schema/render-guard assertions):
 ```sh
-helm lint charts/flux-drift-webhook -n flux-system
-helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/dev-values.yaml
-helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/prod-values.yaml
-helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system | kubeconform -strict -ignore-missing-schemas -summary
-# Dedicated-namespace install example:
-helm template flux-drift-webhook charts/flux-drift-webhook -n flux-drift-webhook-system --set config.fluxNamespace=flux-system | kubeconform -strict -ignore-missing-schemas -summary
+./hack/test-helm-chart.sh   # also run automatically by `make verify-manifests` and `make verify`
 ```
 GitHub Actions lints the chart on every pull request (the `helm` job) and publishes it to
 `oci://ghcr.io/pmialon/charts/flux-drift-webhook` on `vX.Y.Z` tags (the release workflow). Keep the

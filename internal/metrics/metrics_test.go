@@ -17,11 +17,22 @@ limitations under the License.
 package metrics
 
 import (
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
+
+var defaultMetricsOnce = sync.OnceValue(NewMetrics)
+
+func TestNewMetricsDefaultRegistry(t *testing.T) {
+	m := defaultMetricsOnce()
+	if m == nil || m.requestsTotal == nil || m.ownerLookupErrorsTotal == nil {
+		t.Fatal("NewMetrics() returned incomplete Metrics instance")
+	}
+}
 
 func TestNewMetrics(t *testing.T) {
 	reg := prometheus.NewRegistry()
@@ -146,16 +157,40 @@ func TestSanitizeLabels(t *testing.T) {
 	if got := testutil.ToFloat64(m.denialsTotal.WithLabelValues("UPDATE", "<unknown>")); got != 1 {
 		t.Errorf("sanitized kind count = %v, want 1", got)
 	}
+	m.RecordDenial("CREATE", "")
+	if got := testutil.ToFloat64(m.denialsTotal.WithLabelValues("CREATE", "<unknown>")); got != 1 {
+		t.Errorf("empty kind count = %v, want 1", got)
+	}
+	m.RecordDenial("DELETE", strings.Repeat("A", 64))
+	if got := testutil.ToFloat64(m.denialsTotal.WithLabelValues("DELETE", "<unknown>")); got != 1 {
+		t.Errorf("oversized kind count = %v, want 1", got)
+	}
+	m.RecordDenial("CONNECT", "HorizontalPodAutoscalerV2")
+	if got := testutil.ToFloat64(m.denialsTotal.WithLabelValues("CONNECT", "HorizontalPodAutoscalerV2")); got != 1 {
+		t.Errorf("valid kind count = %v, want 1", got)
+	}
 
-	// Nil receiver must not panic.
+	m.RecordOwnerLookupError("Kustomization")
+	m.RecordOwnerLookupError("HelmRelease")
+	if got := testutil.ToFloat64(m.ownerLookupErrorsTotal.WithLabelValues("Kustomization")); got != 1 {
+		t.Errorf("Kustomization owner lookup error count = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.ownerLookupErrorsTotal.WithLabelValues("HelmRelease")); got != 1 {
+		t.Errorf("HelmRelease owner lookup error count = %v, want 1", got)
+	}
+
+	// Nil receivers must not panic.
 	var nilMetrics *Metrics
 	nilMetrics.RecordRequest("UPDATE", "allowed_not_managed")
 	nilMetrics.RecordDenial("UPDATE", "Pod")
 	nilMetrics.RecordOwnershipConflict("Pod", "a/b", "c/d")
+	nilMetrics.RecordOwnerLookupError("Kustomization")
 	nilMetrics.RecordConfigUpdate("success")
 	nilMetrics.SetConfigSyncSuccess(true)
 	nilMetrics.SetCABundleValid(true)
 	nilMetrics.StartTimer("UPDATE").ObserveDuration()
+	var nilTimer *Timer
+	nilTimer.ObserveDuration()
 }
 
 func TestConfigHealthMetrics(t *testing.T) {
@@ -168,6 +203,15 @@ func TestConfigHealthMetrics(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(m.configUpdatesTotal.WithLabelValues("error")); got != 0 {
 		t.Errorf("initial error count = %v, want 0", got)
+	}
+
+	m.RecordConfigUpdate("success")
+	m.RecordConfigUpdate("error")
+	if got := testutil.ToFloat64(m.configUpdatesTotal.WithLabelValues("success")); got != 1 {
+		t.Errorf("recorded success count = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.configUpdatesTotal.WithLabelValues("error")); got != 1 {
+		t.Errorf("recorded error count = %v, want 1", got)
 	}
 
 	m.SetConfigSyncSuccess(true)
