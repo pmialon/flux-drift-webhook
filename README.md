@@ -61,10 +61,11 @@ Four properties make the check robust against real drift:
   later request. Stripping the Flux labels together with the drift in a single
   request is likewise caught — the management gate also evaluates the old
   object's labels.
-- Fields the owning Kustomization excludes from drift detection via `.spec.ignore`
-  (Flux v2.9 DriftIgnoreRules) are **waived** (`allowed_drift_ignored_field`): Flux
-  neither corrects nor reapplies them, so a manual edit is allowed. See
-  [2c. Ignored Fields](#2c-ignored-fields-specignore).
+- Fields the owning Kustomization (`.spec.ignore`, Flux v2.9 DriftIgnoreRules)
+  or HelmRelease (`.spec.driftDetection.ignore`) excludes from drift detection
+  are **waived** (`allowed_drift_ignored_field`): Flux neither corrects nor
+  reapplies them, so a manual edit is allowed. See
+  [2c. Ignored Fields](#2c-ignored-fields-specignore--helmreleasespecdriftdetectionignore).
 
 ## Architecture
 
@@ -421,10 +422,11 @@ Namespaces excluded from interception — nothing in them is ever drift-protecte
 - `kube-system`, `kube-public`, `kube-node-lease` — mutating control-plane objects mid-request
   is a cluster-stability risk, and their controllers legitimately rewrite Flux-labelled
   derivatives (Endpoints, EndpointSlices).
-- **The webhook's own namespace** (`flux-system` by default) — self-deadlock avoidance: the
-  webhook, its certificates and its configuration must stay repairable even when the webhook
-  misbehaves. Consequence worth knowing: **Flux's own custom resources (Kustomizations,
-  HelmReleases, GitRepositories…) in `flux-system` are NOT drift-protected** — `kubectl edit`
+- **The webhook's own namespace and the Flux namespace** (`flux-system` by default; both
+  namespaces when deployed into a dedicated namespace with `--webhook-namespace`) — self-deadlock
+  avoidance: the webhook, its certificates and its configuration must stay repairable even when the
+  webhook misbehaves. Consequence worth knowing: **Flux's own custom resources (Kustomizations,
+  HelmReleases, GitRepositories…) in the Flux namespace are NOT drift-protected** — `kubectl edit`
   of a Kustomization path, `flux suspend`, or deleting a source remains possible.
   Compensating controls: Flux's own drift correction re-applies what Git declares, RBAC on the
   Flux CRs, and API audit logging. The chart can *extend* the exclusions
@@ -451,7 +453,8 @@ Audit first, enforce once the audit stream is clean:
 3. **Triage each `denied_*` reason** before flipping:
    - `denied_update_flux_managed_fields` / `denied_delete_flux_managed` — genuine drift, or an
      automation (HPA on a Flux-declared `.spec.replicas`?) fighting Flux. Fix the manifest
-     (stop declaring the field) or add the owner's `.spec.ignore` for it.
+     (stop declaring the field) or add the field to `Kustomization.spec.ignore` /
+     `HelmRelease.spec.driftDetection.ignore`.
    - `denied_wrong_flux_controller` — two reconcilers own the same object; give it one owner
      (see `flux_drift_webhook_ownership_conflicts_total` for the pair).
    - `denied_create_inventory_unavailable` — the webhook cannot read the owning
@@ -513,7 +516,7 @@ alongside the PodMonitor:
 | `FluxDriftWebhookCABundleMissing` | critical | `flux_drift_webhook_vwc_cabundle_valid == 0` for 5m — API server TLS calls fail open under `failurePolicy: Ignore` |
 | `FluxDriftWebhookConfigUpdateFailing` | critical | The ValidatingWebhookConfiguration re-apply has been failing for 10m (protection may be disarmed) |
 | `FluxDriftWebhookOwnerLookupErrors` | warning | Sustained failures reading owning Kustomization/HelmRelease objects (`owner_lookup_errors_total`) |
-| `FluxDriftWebhookHighLatency` | warning | P99 admission latency exceeds 1s for 5m (approaching the 3s VWC fail-open timeout) |
+| `FluxDriftWebhookHighLatency` | warning | P99 admission latency exceeds 2s for 5m (approaching the 3s VWC fail-open timeout) |
 | `FluxDriftWebhookDenySpike` | warning | Sustained denial rate above 1 req/s for 10m (something is fighting drift prevention) |
 | `FluxDriftWebhookOwnershipConflict` | warning | Two Flux reconcilers are flipping ownership of the same resource |
 
@@ -551,24 +554,31 @@ OOM-killed webhook fails open silently (`failurePolicy: Ignore`), which is exact
 
 ```
 flux-drift-webhook/
-├── cmd/webhook/              # Main entry point
+├── cmd/webhook/              # Main entry point & CLI/drain/readiness tests
 ├── internal/
-│   ├── config/              # Configuration constants
-│   ├── controller/          # Webhook config controller
-│   ├── metrics/             # Prometheus metrics
+│   ├── config/              # Shared constants, identities & namespace exclusions
+│   ├── controller/          # VWC controller + envtest VWC & live TLS admission suites
+│   ├── metrics/             # Prometheus collectors & PrometheusRule alert contract tests
 │   └── webhook/             # Core webhook logic
 │       ├── handler.go       # Admission handler
-│       ├── fields.go        # SSA field protection
-│       ├── ignore.go        # Kustomization .spec.ignore (DriftIgnoreRules)
-│       ├── auth.go          # Authentication
-│       └── labels.go        # Label detection
+│       ├── fields.go        # SSA field protection & value diff
+│       ├── ignore.go        # Kustomization .spec.ignore & HelmRelease .spec.driftDetection.ignore
+│       ├── cache.go         # Cache diet (StripOwnerForCache, metadata-only Namespaces)
+│       ├── reasons.go       # Decision-label contract constants
+│       ├── auth.go          # Flux & system-controller identity matching
+│       ├── labels.go        # Label & bypass detection
+│       └── fuzz_test.go     # 8 native Go fuzz targets
+├── charts/flux-drift-webhook/ # Official OCI Helm chart + JSON schema
 ├── deploy/
 │   ├── base/                # Kustomize base
 │   └── overlays/            # Environment overlays
 │       ├── dev/             # Audit-only mode
 │       └── prod/            # Enforce mode (no --audit-only patch)
-└── e2e/                     # E2E suites (audit + enforce) and vendored
-                             # cert-manager / Prometheus Operator CRDs / Flux / podinfo
+├── hack/
+│   ├── boilerplate.go.txt   # Apache-2.0 header template (enforced by goheader)
+│   └── test-helm-chart.sh   # Positive + negative Helm chart & schema test suite
+├── e2e/                     # E2E suites (audit, enforce, live Helm install) & vendored manifests
+└── .dockerignore
 ```
 
 ### Building from Source
@@ -596,27 +606,41 @@ make ci
 
 ### Running Tests
 
-The suite has three tiers:
+The suite has five tiers:
 
-1. **CGO-free stdlib unit tests** (`make test`) — run on any host; also exercises the fuzz
-   seed corpora. `make test-race` adds the race detector (requires CGO).
-2. **Envtest integration suite** (`make test-integration`) — Go tests behind the
-   `//go:build integration` tag that run against a real kube-apiserver via
-   `fluxcd/pkg/runtime` testenv.
-3. **Native Go fuzz targets** (`make fuzz-smoketest`) — short fuzzing smoke run over the
-   fuzz targets.
+1. **CGO-free stdlib unit tests & alert contract** (`make test`) — run on any host; covers all
+   packages (`cmd/webhook`, `internal/config`, `internal/controller`, `internal/metrics`,
+   `internal/webhook`), exercises the fuzz seed corpora, verifies the 26-reason decision-label
+   contract (`TestDecisionLabelContract`), and validates the 7 shipped `PrometheusRule` alerts
+   against registered collectors and Helm chart parity (`TestPrometheusRuleAlertContract`).
+   `make test-race` adds the race detector (requires CGO).
+2. **Manifest & Helm positive/negative verification** (`make verify-manifests` /
+   `./hack/test-helm-chart.sh`) — validates Kustomize overlays with `kubeconform` plus 12 positive
+   Helm renders (default, dev/prod, BYO-TLS, ClusterIssuer, Ed25519/RSA, dedicated namespace,
+   egress, PDB, `test-connection`) and 13 negative JSON-schema/render-guard failure assertions.
+3. **Native Go fuzz targets** (`make fuzz-smoketest`) — smoke run over all 8 fuzz targets in
+   `internal/webhook/fuzz_test.go`.
+4. **Envtest integration suite** (`make test-integration`) — Go tests behind the
+   `//go:build integration` tag running against a real kube-apiserver (matrixed on Kubernetes
+   1.30.3 and 1.37.0 in CI), covering VWC SSA/CEL and live TLS `AdmissionReview` end-to-end flows.
+5. **Kind E2E suite** (`make test-e2e`) — spins up a kind cluster with vendored cert-manager,
+   Prometheus Operator CRDs, Flux, and podinfo; runs the audit suite, the enforce suite
+   (`E1`–`E16`, `H1`–`H5`), and a live `helm upgrade --install` + `helm test`.
 
 ```bash
-# Unit tests (CGO-free; runs the fuzz seed corpora)
+# Unit tests (CGO-free; runs the fuzz seed corpora and alert contract)
 make test-unit
 
 # Unit tests with the race detector (requires CGO)
 make test-race
 
+# Manifests + Helm chart positive/negative test suite
+make verify-manifests
+
 # Integration tests (envtest — real apiserver via setup-envtest)
 make test-integration
 
-# Fuzz smoke test
+# Fuzz smoke test (all 8 targets)
 make fuzz-smoketest
 
 # E2E tests (requires kind)
@@ -679,7 +703,8 @@ OCI Helm chart, and a GitHub release with signed checksums (see [`SECURITY.md`](
    ```
 3. If the controller does **not** use SSA, the webhook cannot attribute its change
    and will deny it. Exclude the field via the owning Kustomization's
-   `.spec.ignore` (see [2c](#2c-ignored-fields-specignore)), or use the bypass
+   `.spec.ignore` or HelmRelease's `.spec.driftDetection.ignore` (see
+   [2c](#2c-ignored-fields-specignore--helmreleasespecdriftdetectionignore)), or use the bypass
    annotation. Allowlisting such controllers on UPDATE is a
    [future improvement](#future-improvements).
 </details>

@@ -118,21 +118,27 @@ generated `HelmRepository`/`HelmRelease` manifests and let Flux reconcile them â
 
 | Key | Description | Default |
 |-----|-------------|---------|
+| `nameOverride` / `fullnameOverride` | Override chart name / full release resource name | `""` / `""` |
 | `image.repository` | Image repository | `ghcr.io/pmialon/flux-drift-webhook` |
 | `image.tag` | Image tag (defaults to chart `appVersion`) | `""` |
 | `image.digest` | Pin by digest (`sha256:â€¦`); wins over `tag` | `""` |
 | `image.pullPolicy` | Container image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | Image pull secrets (applied to Deployment and `helm test` Pod) | `[]` |
 | `replicaCount` | Replicas (ignored when `autoscaling.enabled=true`) | `3` |
+| `podAnnotations` / `podLabels` | Extra annotations / labels added to webhook pods | `{}` / `{}` |
+| `podSecurityContext` | Pod-level security context (`runAsNonRoot`, `RuntimeDefault` seccomp) | restricted |
+| `securityContext` | Container-level security context (`readOnlyRootFilesystem`, drop `ALL`) | restricted |
+| `livenessProbe` / `readinessProbe` | Probe `initialDelaySeconds` and `periodSeconds` | `15s`/`20s` & `5s`/`10s` |
 | `terminationGracePeriodSeconds` | Pod graceful termination period (keep above `config.shutdownDelay`) | `30` |
 | `service.type` / `service.port` / `service.name` | Service type, port (`--webhook-service-port`), and optional name override (`--webhook-service-name`) | `ClusterIP` / `443` / `""` |
 | `ports.webhook` / `ports.metrics` / `ports.health` | Container ports for admission TLS, metrics, and probes | `9443` / `8080` / `8081` |
+| `config.certDir` | Directory where the TLS Secret is mounted (`--cert-dir`) | `/certs` |
 | `config.auditOnly` | Audit-only mode (log without blocking) | `false` |
 | `config.logEncoding` | `json` or `console` | `json` |
 | `config.logLevel` | `trace`/`debug`/`info`/`error` (empty = binary default) | `""` |
 | `config.fluxNamespace` | Namespace where Flux controllers run; set explicitly when deploying into a dedicated namespace | `""` (`flux-system`) |
 | `config.webhookName` | ValidatingWebhookConfiguration name | `""` (`flux-drift-webhook.fluxcd.io`) |
-| `config.vwcResyncInterval` | VWC re-apply cadence (`--vwc-resync-interval`) | `""` (`5m`) |
+| `config.vwcResyncInterval` | VWC re-apply cadence (`--vwc-resync-interval`); `config.discoveryInterval` is the deprecated alias | `""` (`5m`) |
 | `config.namespaceLabel` / `config.namespaceLabelValue` | Optional namespace label filter | `""` |
 | `config.namespaceFetchTimeout` | Timeout for cached namespace lookups | `""` (`2s`) |
 | `config.systemControllerSas` | Extra control-plane identities (CSV of `ns:sa` or `system:` usernames) | `""` |
@@ -144,11 +150,12 @@ generated `HelmRepository`/`HelmRelease` manifests and let Flux reconcile them â
 | `config.kubeApiQps` / `config.kubeApiBurst` | Kubernetes API client rate limits (empty = binary defaults 50/300) | `""` |
 | `resources` | Requests/limits (Burstable QoS; no CPU limit on purpose) | requests `25m` / `64Mi`, limit `128Mi` |
 | `runtime.gomaxprocs` / `runtime.gomemlimit` | Go runtime tuning (keep `gomemlimit` below `resources.limits.memory`) | `"1"` / `"100MiB"` |
-| `autoscaling.enabled` | CPU-only HPA (`minReplicas`/`maxReplicas`/`targetCPUUtilizationPercentage`) | `true` (3â€“9 / 1200%) |
+| `autoscaling.enabled` | CPU-only HPA (`minReplicas`/`maxReplicas`/`targetCPUUtilizationPercentage`/`behavior`) | `true` (3â€“9 / 1200%) |
 | `podDisruptionBudget.enabled` | PDB (`minAvailable` or `maxUnavailable`, mutually exclusive) | `true` (`minAvailable: 1`) |
 | `webhook.failurePolicy` | VWC `failurePolicy`: `Ignore` (fail-open) or `Fail` (fail-closed) | `Ignore` |
 | `webhook.timeoutSeconds` | Admission timeout (1â€“30s) | `3` |
 | `webhook.extraExcludedNamespaces` | Extra namespaces excluded from interception (appended after built-ins) | `[]` |
+| `nodeSelector` / `tolerations` / `affinity` | Pod scheduling overrides (empty `affinity` renders default host anti-affinity) | `{}` / `[]` / `{}` |
 | `priorityClassName` | PriorityClass protecting the pods from eviction | `""` |
 | `topologySpreadConstraints` | Pod topology spread constraints | `[]` |
 | `networkPolicy.enabled` | NetworkPolicy for webhook, metrics, and health ports | `true` |
@@ -157,11 +164,26 @@ generated `HelmRepository`/`HelmRelease` manifests and let Flux reconcile them â
 | `podMonitor.enabled` | Prometheus Operator `PodMonitor` (`interval`, `path`, `additionalLabels`) | `true` |
 | `prometheusRule.enabled` | Alerts for fail-open outage, missing CA bundle, VWC sync errors, owner lookup errors, high latency, deny spikes, ownership conflicts | `true` |
 | `certManager.enabled` | Manage TLS via cert-manager (`issuer` + `certificate` + VWC `--cert-manager-inject-ca-from`) | `true` |
-| `certManager.certificate.duration` / `renewBefore` | Certificate lifetime knobs | cert-manager defaults |
+| `certManager.issuer.create` / `name` / `kind` | Create self-signed `Issuer`/`ClusterIssuer` or reference an existing one | `true` / `""` / `Issuer` |
+| `certManager.certificate.secretName` / `duration` / `renewBefore` | TLS Secret name override (default `<fullname>-tls`) and certificate lifetime knobs | `""` / cert-manager defaults |
+| `certManager.certificate.privateKey.algorithm` / `size` | Key algorithm (`ECDSA`/`RSA`/`Ed25519`) and size (omitted for `Ed25519`; `>= 2048` for `RSA`) | `ECDSA` / `256` |
 | `tls.secretName` / `tls.caBundle` | External TLS secret + base64 CA, required when `certManager.enabled=false` | `""` |
-| `serviceAccount.create` / `rbac.create` | Create ServiceAccount / ClusterRole(+Binding) / leader-election Role(+Binding) | `true` |
+| `serviceAccount.create` / `name` / `annotations` | Create or reuse a ServiceAccount with optional annotations | `true` / `""` / `{}` |
+| `rbac.create` | Create ClusterRole(+Binding) and leader-election Role(+Binding) | `true` |
 | `extraArgs` / `extraEnv` | Escape-hatch CLI args and env vars for the webhook container | `[]` |
 | `tests.enabled` / `tests.image` | Render a hardened `helm test` TCP connectivity probe | `true` / `docker.io/library/busybox:1.38.0` |
+
+## Validation & render guards
+
+The chart enforces fail-fast checks via [`values.schema.json`](values.schema.json) (`additionalProperties: false`, Go/Prometheus duration regexes, SHA-256 digest format, port/timeout bounds) and template `fail` guards:
+
+- Rejects installs outside `flux-system` unless `config.fluxNamespace` is explicitly set.
+- Rejects `config.namespaceLabelValue` without `config.namespaceLabel`.
+- Rejects `certManager.enabled=false` without both `tls.secretName` and `tls.caBundle`, `certManager.issuer.create=false` without `certManager.issuer.name`, and `RSA` key sizes `< 2048` (and omits `size` for `Ed25519`).
+- Rejects `podDisruptionBudget` setting both `minAvailable` and `maxUnavailable`, or integer `minAvailable >= effectiveMinReplicas` (node-drain deadlock prevention).
+- Rejects `autoscaling.minReplicas > autoscaling.maxReplicas` and `rbac.create=true` with `serviceAccount.create=false` and empty `serviceAccount.name`.
+
+Run the full positive and negative chart verification suite from the repository root with `./hack/test-helm-chart.sh` (also executed by `make verify-manifests` and the CI `helm` job).
 
 The ClusterRole rules are fixed (least-privilege, with VWC `update`/`patch` scoped by
 `resourceNames` to the managed VWC and leader-election `leases` scoped by a namespaced Role). The

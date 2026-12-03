@@ -160,28 +160,8 @@ jobs:
           echo "${KUBECONFORM_SHA256}  kubeconform.tar.gz" | sha256sum -c -
           tar -xzf kubeconform.tar.gz kubeconform
           sudo install -m 0755 kubeconform /usr/local/bin/kubeconform
-      - name: Lint and render chart
-        run: |
-          helm lint charts/flux-drift-webhook -n flux-system
-          helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/dev-values.yaml
-          helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/prod-values.yaml
-          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system \
-            | kubeconform -strict -ignore-missing-schemas -summary
-          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system \
-            -f charts/flux-drift-webhook/ci/dev-values.yaml \
-            | kubeconform -strict -ignore-missing-schemas -summary
-          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system \
-            -f charts/flux-drift-webhook/ci/prod-values.yaml \
-            | kubeconform -strict -ignore-missing-schemas -summary
-          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system \
-            --set certManager.enabled=false \
-            --set tls.secretName=byo-webhook-tls \
-            --set tls.caBundle=dGVzdC1jYQ== \
-            | kubeconform -strict -ignore-missing-schemas -summary
-          helm template flux-drift-webhook charts/flux-drift-webhook -n flux-drift-webhook-system \
-            --set config.fluxNamespace=flux-system \
-            --set networkPolicy.egress.enabled=true \
-            | kubeconform -strict -ignore-missing-schemas -summary
+      - name: Lint and test chart (positive & negative cases)
+        run: ./hack/test-helm-chart.sh
 
   # The only suite that proves the webhook actually BLOCKS: unit tests run
   # against fakes and the audit-mode suite only ever asserts warnings, so

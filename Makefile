@@ -176,11 +176,8 @@ verify-manifests:
 		kustomize build deploy/overlays/prod | kubectl apply --dry-run=client --validate=false -f - > /dev/null; \
 	fi
 	@if command -v helm >/dev/null 2>&1; then \
-		echo "Verifying Helm chart..."; \
-		helm lint charts/flux-drift-webhook -n flux-system; \
-		helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/dev-values.yaml; \
-		helm lint charts/flux-drift-webhook -n flux-system -f charts/flux-drift-webhook/ci/prod-values.yaml; \
-		helm template flux-drift-webhook charts/flux-drift-webhook -n flux-system > /dev/null; \
+		echo "Verifying Helm chart (lint + positive/negative render suite)..."; \
+		./hack/test-helm-chart.sh; \
 	fi
 	@echo "Manifests OK"
 

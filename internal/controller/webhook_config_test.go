@@ -26,14 +26,18 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	crconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/pmialon/flux-drift-webhook/internal/config"
 	"github.com/pmialon/flux-drift-webhook/internal/metrics"
@@ -630,4 +634,126 @@ func gaugeValue(t *testing.T, reg *prometheus.Registry, name string) float64 {
 	}
 	t.Fatalf("gauge %q not found in registry (collected %d metrics)", name, testutil.CollectAndCount(reg))
 	return 0
+}
+
+func TestSetupWithManagerAndEdgeHelpers(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = admissionregistrationv1.AddToScheme(scheme)
+
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "https://127.0.0.1:6443"}, ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             crconfig.Controller{SkipNameValidation: ptr(true)},
+	})
+	if err != nil {
+		t.Fatalf("NewManager() error = %v", err)
+	}
+	r := &WebhookConfigReconciler{
+		Client:           mgr.GetClient(),
+		WebhookName:      "test-webhook",
+		WebhookNamespace: "flux-system",
+		WebhookService:   "flux-drift-webhook",
+		WebhookPath:      "/validate",
+		ResyncInterval:   5 * time.Minute,
+	}
+	if err := r.SetupWithManager(mgr); err != nil {
+		t.Fatalf("SetupWithManager() error = %v", err)
+	}
+
+	// Edge cases of helper functions.
+	if vwcNeedsReconcile(nil, nil, "test-webhook", "") {
+		t.Error("vwcNeedsReconcile(nil, nil) = true, want false")
+	}
+	nonVWC := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "test-webhook"}}
+	if vwcNeedsReconcile(nonVWC, nonVWC, "test-webhook", "") {
+		t.Error("vwcNeedsReconcile(ConfigMap) = true, want false")
+	}
+	if got := stripCABundles(nil); got != nil {
+		t.Errorf("stripCABundles(nil) = %v, want nil", got)
+	}
+	if allCABundlesPresent(nil) {
+		t.Error("allCABundlesPresent(nil) = true, want false")
+	}
+	partial := []admissionregistrationv1.ValidatingWebhook{
+		{ClientConfig: admissionregistrationv1.WebhookClientConfig{CABundle: []byte("pem")}},
+		{ClientConfig: admissionregistrationv1.WebhookClientConfig{}},
+	}
+	if allCABundlesPresent(partial) {
+		t.Error("allCABundlesPresent(partial) = true, want false when one entry is empty")
+	}
+}
+
+func TestReconcile_ApplyErrorAndAnnotatedRecreation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = admissionregistrationv1.AddToScheme(scheme)
+
+	t.Run("Apply failure emits ConfigUpdateFailed and sets sync gauge 0", func(t *testing.T) {
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Apply: func(_ context.Context, _ client.WithWatch, _ runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
+					return errors.New("apply forbidden")
+				},
+			}).
+			Build()
+		reg := prometheus.NewRegistry()
+		recorder := events.NewFakeRecorder(10)
+		r := &WebhookConfigReconciler{
+			Client:           fakeClient,
+			Metrics:          metrics.NewMetricsWithRegistry(reg),
+			EventRecorder:    recorder,
+			WebhookName:      "test-webhook",
+			WebhookNamespace: "flux-system",
+			WebhookService:   "flux-drift-webhook",
+			WebhookPath:      "/validate",
+			ResyncInterval:   5 * time.Minute,
+		}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{
+			NamespacedName: types.NamespacedName{Name: "test-webhook"},
+		}); err == nil {
+			t.Fatal("expected Reconcile() to fail when Apply returns an error")
+		}
+		if got := gaugeValue(t, reg, "flux_drift_webhook_config_sync_success"); got != 0 {
+			t.Errorf("config_sync_success = %v, want 0", got)
+		}
+		select {
+		case ev := <-recorder.Events:
+			if !strings.Contains(ev, "Warning ConfigUpdateFailed") {
+				t.Errorf("expected Warning ConfigUpdateFailed, got %q", ev)
+			}
+		default:
+			t.Error("expected ConfigUpdateFailed event")
+		}
+	})
+
+	t.Run("from-scratch recreation with CertManagerInjectCAFrom emits annotated ConfigRecreated", func(t *testing.T) {
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+		reg := prometheus.NewRegistry()
+		recorder := events.NewFakeRecorder(10)
+		r := &WebhookConfigReconciler{
+			Client:                  fakeClient,
+			Metrics:                 metrics.NewMetricsWithRegistry(reg),
+			EventRecorder:           recorder,
+			WebhookName:             "test-webhook",
+			WebhookNamespace:        "flux-system",
+			WebhookService:          "flux-drift-webhook",
+			WebhookPath:             "/validate",
+			CertManagerInjectCAFrom: "flux-system/flux-drift-webhook",
+			ResyncInterval:          5 * time.Minute,
+		}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{
+			NamespacedName: types.NamespacedName{Name: "test-webhook"},
+		}); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		select {
+		case ev := <-recorder.Events:
+			if !strings.Contains(ev, "Warning ConfigRecreated") || !strings.Contains(ev, "cert-manager.io/inject-ca-from=flux-system/flux-drift-webhook") {
+				t.Errorf("expected annotated ConfigRecreated event, got %q", ev)
+			}
+		default:
+			t.Fatal("expected ConfigRecreated event on annotated recreation")
+		}
+	})
 }
