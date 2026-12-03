@@ -465,7 +465,7 @@ Audit first, enforce once the audit stream is clean:
 4. **Flip to enforce** (`deploy/overlays/prod`, or `config.auditOnly=false`) and keep the
    shipped PrometheusRule alerts active — `FluxDriftWebhookDown` is your fail-open signal.
 
-The full decision-reason reference lives in [CLAUDE.md](CLAUDE.md) (Prometheus Metrics
+The full decision-reason reference lives in [AGENTS.md](AGENTS.md) (Prometheus Metrics
 section); the machine-readable list is `webhook.AllDecisionReasons`.
 
 ## Monitoring
@@ -816,7 +816,7 @@ Planned enhancements:
 
 Contributions are welcome! Please read the following before contributing:
 
-1. **Code Style** — Follow conventions in [CLAUDE.md](CLAUDE.md)
+1. **Code Style** — Follow conventions in [AGENTS.md](AGENTS.md)
 2. **Testing** — All new features must include unit tests
 3. **Documentation** — Update README and relevant docs
 4. **Commit Messages** — Use [Conventional Commits](https://www.conventionalcommits.org/) (`type(scope): subject`)
@@ -842,7 +842,7 @@ git push origin feat/my-feature
 
 - [DEVELOPMENT.md](DEVELOPMENT.md) — Local build, test and deploy workflow
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines, DCO sign-off and commit conventions
-- [CLAUDE.md](CLAUDE.md) — Architecture, configuration and conventions
+- [AGENTS.md](AGENTS.md) — AI assistant guidance, architecture, configuration and conventions (`CLAUDE.md` symlinks here)
 
 ## Related Projects
 
