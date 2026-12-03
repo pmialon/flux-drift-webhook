@@ -67,7 +67,7 @@ templates in sync with `deploy/base` (the chart mirrors it 1:1).
 ## Running locally
 The webhook needs TLS certificates and a reachable API server. The simplest path is the kind-based
 flow in `e2e/run-e2e.sh`, which installs cert-manager, deploys the webhook and runs the integration
-tests. See [`CLAUDE.md`](CLAUDE.md) for the architecture and configuration flags.
+tests. See [`AGENTS.md`](AGENTS.md) for the architecture and configuration flags.
 
 ## Before opening a pull request
 Run `make verify` — it must pass and leave a clean git tree (no uncommitted codegen/tidy/format
