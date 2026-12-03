@@ -9,6 +9,38 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 Nothing yet.
 
+## [0.4.4] - 2026-12-03
+
+Comprehensive test coverage expansion across Go packages, PrometheusRule
+alerts, and Helm chart guards, plus full documentation audit and completion.
+
+### Added
+
+- `internal/config/config_test.go` covering slice-clone immutability on all
+  config accessors and `BuildExcludedNamespaces` ordering/deduplication
+  (100% package coverage).
+- `internal/metrics/alerts_test.go` (`TestPrometheusRuleAlertContract`)
+  verifying all 7 shipped `PrometheusRule` alerts against registered
+  collectors, valid metadata/PromQL delimiters, and 1:1 parity with the
+  Helm chart template.
+- `hack/test-helm-chart.sh` (wired into `make verify-manifests` and the CI
+  `helm` job) exercising 12 positive `kubeconform` renders and 13 negative
+  JSON-schema and template fail-guard assertions.
+- Unit tests in `cmd/webhook/main_test.go` (`parseOptionsFrom`,
+  `formatVersion`, `registerReadinessGates`, `warmInformerCaches`, 100%
+  `validateOptions` branches), `internal/metrics/metrics_test.go` (100%
+  coverage, `-count=2` safe), and `internal/controller/webhook_config_test.go`
+  (`SetupWithManager`, `Apply` error handling, annotated `ConfigRecreated`,
+  helper edge cases).
+
+### Fixed
+
+- Documentation accuracy and completeness across `README.md`, `CLAUDE.md`,
+  `DEVELOPMENT.md`, `CONTRIBUTING.md`, and `charts/flux-drift-webhook/README.md`
+  (including the `FluxDriftWebhookHighLatency` threshold description `2s`,
+  broken Markdown anchors, full Helm values reference, validation guards
+  section, and 5-tier testing overview).
+
 ## [0.4.3] - 2026-12-03
 
 Supply-chain CI/release hardening, graceful shutdown draining, dedicated
@@ -358,7 +390,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.0...v0.4.1
