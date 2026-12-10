@@ -103,7 +103,7 @@ flux-drift-webhook/
 │   ├── test-enforce.sh                 # Enforce-mode tests (E1–E22, H1–H5)
 │   └── test-helm.sh                    # Helm chart tests (C1–C9: install, helm test, enforcement, upgrade of a value shared with the controller)
 ├── .github/
-│   ├── dependabot.yaml                 # Go modules, Actions, Dockerfile bases, chart test image (7-day cooldown)
+│   ├── dependabot.yaml                 # Go modules, Actions, Dockerfile bases (7-day cooldown)
 │   └── workflows/                      # ci, codeql, dependency-review, scorecard, scan (weekly), release, release-dry-run
 ├── .golangci.yml                       # golangci-lint configuration (lints the `integration` build tag too)
 ├── .goreleaser.yaml                    # GitHub release assets (draft; published by release.yaml)
@@ -661,7 +661,7 @@ The third-party manifests are **committed** under `e2e/`, so the suite needs no 
 
 Seven GitHub Actions workflows live in `.github/workflows/` (all checkout steps use `persist-credentials: false`, every job declares explicit `timeout-minutes`, and every action is pinned by commit SHA except the SLSA generator, which must be referenced by tag).
 
-**What has run on GitHub-hosted runners, and what has not.** The `ci.yaml` jobs, CodeQL, dependency review and the release rehearsal ran on the pull request that introduced them. Dependency review needs the repository's dependency graph: with the graph disabled the job fails with `Forbidden`. Scorecard and `scan.yaml` run on `main` and on a schedule only, and the signing, provenance, verification, draft and publish jobs of `release.yaml` run for the first time on the next `v*` tag. The new jobs gate merges only once they are added to branch protection.
+**What has run on GitHub-hosted runners, and what has not.** Every workflow has run at least once: the `ci.yaml` jobs, CodeQL, dependency review and the release rehearsal on the pull request that introduced them, Scorecard on `main`, `scan.yaml` on demand, and all of `release.yaml` for v0.5.0. Dependency review needs the repository's dependency graph: with the graph disabled the job fails with `Forbidden`. `main` has no branch protection, so none of these jobs gates a merge until they are added to one.
 
 **`ci.yaml`** (with PR concurrency cancellation) runs on every pull request and push to `main`; it sets `defaults.run.shell: bash`, i.e. `-eo pipefail` for every `run:` step (GitHub's default shell has no `pipefail`, so `kustomize build | kubeconform` used to pass when the build failed):
 
@@ -706,7 +706,7 @@ kubeconform, kustomize and shellcheck are installed by `hack/ci-install-tools.sh
 
 A failure before `publish` leaves untagged digests and at most a draft. "Re-run failed jobs" is always safe; a full re-run is refused by `preflight` once a version tag exists. Both ghcr.io packages must be public: `verify` reads them without credentials on purpose.
 
-**`release-dry-run.yaml`** runs on pull requests that touch the release path (the two release workflows, `.goreleaser.yaml`, `Dockerfile`, `.dockerignore`, `hack/release/`, the chart, `deploy/`) and on demand. It executes the same scripts against a `registry:2` service container: build by digest, smoke test, chart push, manifest render, GoReleaser in snapshot mode, tag promotion and its refusals, the gate refusing unsigned artefacts, and a second build asserting an identical `linux/amd64` image. It holds no signing identity and no write permission, so keyless signing, the SLSA generator, the GitHub release and ghcr.io are not rehearsed: the first real tag is the first execution of `sign`, `provenance`, `verify`, `draft`, `publish` and `verify-published`. Being path-filtered, it must not be made a required status check.
+**`release-dry-run.yaml`** runs on pull requests that touch the release path (the two release workflows, `.goreleaser.yaml`, `Dockerfile`, `.dockerignore`, `hack/release/`, the chart, `deploy/`) and on demand. It executes the same scripts against a `registry:2` service container: build by digest, smoke test, chart push, manifest render, GoReleaser in snapshot mode, tag promotion and its refusals, the gate refusing unsigned artefacts, and a second build asserting an identical `linux/amd64` image. It holds no signing identity and no write permission, so keyless signing, the SLSA generator, the GitHub release and ghcr.io are not rehearsed: only a real tag executes `sign`, `provenance`, `verify`, `draft`, `publish` and `verify-published`. Being path-filtered, it must not be made a required status check.
 
 `ci.yaml` jobs are wired to the `make` targets above, so the local `make verify` / `make ci` gate mirrors CI. `make verify` skips zizmor, shellcheck and hadolint with a message when they are not installed; CI never skips them.
 

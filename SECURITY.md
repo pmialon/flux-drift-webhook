@@ -140,10 +140,9 @@ older clients are not tested against its signature format), `crane`,
 one or more of `image`, `provenance`, `chart`, `assets`, `tags` after the version to run only those
 checks. The commands it runs are the ones below.
 
-> **Status.** The pipeline that pushes by digest, verifies and only then tags is new, and no
-> release has gone through it yet: it was rehearsed against a local registry, where nothing is
-> signed, so the script has only been shown to *refuse* unsigned artefacts. Its first run against
-> real signatures will be the next release. Releases up to 0.4.4 were signed by the previous
+> **Status.** The pipeline that pushes by digest, verifies and only then tags released 0.5.0, the
+> first version to go through it: the script verified its signatures and provenance before and
+> after publication. Releases up to 0.4.4 were signed by the previous
 > pipeline under the same identity; the script has a branch for their install manifest (image by
 > tag alone) that was checked by reading only.
 
