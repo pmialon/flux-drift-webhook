@@ -94,6 +94,10 @@ formatters:
 
 run:
   timeout: 5m
+  # The envtest suite lives behind `//go:build integration`; without the tag
+  # those files are invisible to every linter.
+  build-tags:
+    - integration
 
 issues:
   max-issues-per-linter: 0

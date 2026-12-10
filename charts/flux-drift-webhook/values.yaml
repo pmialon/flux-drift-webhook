@@ -46,6 +46,9 @@ securityContext:
     drop: ["ALL"]
 
 service:
+  # ClusterIP is the only accepted type: the API server reaches the webhook
+  # through the VWC's clientConfig.service, and any other type would publish
+  # the unauthenticated admission endpoint outside the cluster network.
   type: ClusterIP
   # Service port (the API server connects here); targetPort is ports.webhook.
   # Passed to the controller via --webhook-service-port when non-default.
@@ -134,15 +137,24 @@ autoscaling:
 
 podDisruptionBudget:
   enabled: true
-  # Set either minAvailable or maxUnavailable (not both). When minAvailable is
-  # an integer, it must be strictly lower than the effective minimum replicas so
-  # node drains are never deadlocked.
+  # Set either minAvailable or maxUnavailable (not both), as a pod count or a
+  # percentage ("50%"). The budget must leave at least one pod evictable at the
+  # effective minimum replica count (autoscaling.minReplicas, or replicaCount
+  # without autoscaling), or node drains would block forever: the render fails
+  # otherwise. Percentages are rounded up, as Kubernetes does.
+  # Pods that are not Ready are always evictable
+  # (unhealthyPodEvictionPolicy: AlwaysAllow).
   minAvailable: 1
   maxUnavailable: null
 
 # ValidatingWebhookConfiguration knobs. The chart renders these into the VWC
 # manifest AND passes them to the controller (which re-applies the VWC), so
 # both writers stay byte-identical — do not patch the VWC out-of-band instead.
+# Changing one on an installed release: the pods still running apply the
+# previous value until the rollout replaces them. Helm 4 applies server-side
+# and stops on that as a field conflict with "flux-drift-webhook" — pass
+# --force-conflicts to `helm upgrade`. Helm 3 applies client-side and Flux's
+# helm-controller forces conflicts: neither needs anything.
 webhook:
   # Ignore (default) fails open when the webhook is down: writes go through
   # unchecked rather than the cluster wedging. Fail closes that gap at the
@@ -158,10 +170,28 @@ webhook:
 
 networkPolicy:
   enabled: true
+  # -- Optional ingress peers allowed to reach the webhook port
+  # (NetworkPolicyPeer list). Empty = unrestricted, matching deploy/base. The
+  # endpoint is unauthenticated: any workload that reaches it can submit
+  # AdmissionReviews, so listing the API server here closes it to the rest of
+  # the cluster. No default can do that, because what the API server looks
+  # like to a NetworkPolicy depends on the platform and the CNI:
+  #   - control plane on the host network of its nodes: one ipBlock per node
+  #     address — or per tunnel address, where the CNI encapsulates
+  #     node-to-pod traffic;
+  #   - CNIs that do not match node traffic against ipBlock (Cilium by
+  #     default): leave this empty and write the CNI's own policy;
+  #   - managed control planes: whatever carries the calls into the cluster,
+  #     e.g. the konnectivity-agent pods or the provider's network range.
+  # A wrong list makes every admission call fail (fail-open under
+  # failurePolicy Ignore): roll it out watching FluxDriftWebhookFailOpen.
+  # `helm test` probes the Service from a Pod of the release namespace
+  # labelled app.kubernetes.io/component=test; list it too, or the test fails.
+  webhookFrom: []
   # -- Optional ingress peers allowed to reach the metrics port
   # (NetworkPolicyPeer list, e.g. a namespaceSelector for the monitoring
-  # namespace). Empty = unrestricted, matching deploy/base. Both the webhook
-  # port (API server) and health-probe port (kubelet) stay open regardless.
+  # namespace). Empty = unrestricted, matching deploy/base. The health-probe
+  # port (kubelet) stays open regardless.
   metricsFrom: []
   # -- Optional Egress policy. Disabled by default (ingress-only matches
   # deploy/base). When enabled, populate rules to allow traffic to the
@@ -181,8 +211,17 @@ podMonitor:
 # Alert rules for the silent failure modes (fail-open outage, VWC re-apply
 # errors, deny spikes, ownership conflicts). Requires the Prometheus Operator
 # PrometheusRule CRD, like podMonitor requires the PodMonitor CRD.
+# FluxDriftWebhookFailOpen and FluxDriftWebhookFailClosed read kube-apiserver
+# metrics: they stay silent unless the same Prometheus scrapes the API server
+# (the kube-prometheus-stack default).
 prometheusRule:
   enabled: true
+  # -- Scrape job FluxDriftWebhookDown watches. Empty = the job of the chart's
+  # PodMonitor, "<release namespace>/<fullname>". Required when
+  # podMonitor.enabled=false: give the job label your own scrape configuration
+  # sets on the webhook pods, since the alert fires for as long as that job
+  # has no healthy target.
+  job: ""
   # Extra labels for the Prometheus Operator's rule selector (e.g. release: kube-prometheus-stack).
   additionalLabels: {}
 
@@ -190,11 +229,20 @@ prometheusRule:
 certManager:
   enabled: true
   issuer:
-    # When create=true, a self-signed Issuer is rendered; set false to reference
-    # an existing issuer via name/kind.
+    # create=true renders a private two-tier PKI: a self-signed issuer (name and
+    # kind below; the name defaults to "<fullname>-issuer") that only issues the
+    # CA Certificate "<fullname>-ca" (ECDSA P-256, valid 10 years), and the
+    # Issuer "<fullname>-ca-issuer" that signs the serving certificate with it.
+    # The API server then trusts the CA, which renewals of the serving
+    # certificate do not change. kind applies to the self-signed issuer alone:
+    # the CA Certificate, its Secret and its Issuer always live in the release
+    # namespace.
+    # create=false has the existing issuer name/kind sign the serving
+    # certificate directly, and renders neither issuer nor CA.
     create: true
     name: ""
     kind: Issuer
+  # The serving certificate.
   certificate:
     secretName: ""   # defaults to "<fullname>-tls"
     duration: ""     # e.g. "2160h" (90d); empty = cert-manager default

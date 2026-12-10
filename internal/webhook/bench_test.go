@@ -83,11 +83,11 @@ func Benchmark_GetConflictingFields(b *testing.B) {
 	modified := ComputeFieldDiff(oldObj, newObj)
 
 	raw := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:1.0", 1)
-	objMeta, _, err := (&DriftPreventionHandler{}).extractRequestMetadata(deploymentUpdateRequest(raw, raw))
+	objMeta, _, err := extractRequestMetadata(deploymentUpdateRequest(raw, raw))
 	if err != nil {
 		b.Fatal(err)
 	}
-	fluxFields, err := FluxManagedFields(objMeta.ManagedFields)
+	fluxFields, err := FluxManagedFields(objMeta.ManagedFields, false)
 	if err != nil {
 		b.Fatal(err)
 	}

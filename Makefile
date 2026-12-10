@@ -1,4 +1,4 @@
-.PHONY: build test test-race test-unit test-integration test-e2e e2e-vendor test-webhook test-enforce fuzz-smoketest lint fmt vet tidy coverage docker-build docker-push deploy-dev deploy-prod undeploy generate verify verify-structure verify-build verify-manifests verify-docker verify-dirty clean envtest ci
+.PHONY: build test test-race test-unit test-integration test-e2e e2e-vendor test-webhook test-enforce fuzz-smoketest lint lint-workflows lint-actionlint lint-zizmor lint-shell lint-docker fmt vet tidy vulncheck coverage coverage-check docker-build docker-push deploy-dev deploy-prod undeploy generate verify verify-structure verify-deps verify-build verify-manifests verify-docker verify-dirty clean envtest ci
 
 IMG ?= flux-drift-webhook:latest
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -31,6 +31,26 @@ PODINFO_VERSION ?= 6.17.0
 LOCALBIN ?= $(CURDIR)/bin
 ENVTEST ?= go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3
 ENVTEST_K8S_VERSION ?= 1.37.0
+
+## Lint and security tooling. CI calls the targets below instead of the tools,
+## so that each version is pinned in one place.
+GOVULNCHECK_VERSION ?= v1.10.0
+ACTIONLINT_VERSION ?= v1.7.12
+# zizmor is not a Go program: use the one on the PATH, or e.g. ZIZMOR="uvx zizmor".
+# CI runs it through zizmor-action, which pins the version it installs.
+ZIZMOR ?= zizmor
+SHELL_SCRIPTS := $(wildcard e2e/*.sh hack/*.sh)
+
+# Floor, in percent, for the total statement coverage of the unit-test profile
+# (`make coverage-check`). It stops a regression; it is not a target to reach.
+COVERAGE_MIN ?= 89
+
+# $(call require-tool,<tool>) guards a lint recipe whose tool may be absent: on
+# a workstation the target is skipped with a message, so `make verify` does not
+# require every linter; under CI (runners set CI=true) it fails, because a
+# skipped gate reads as a passed one. The recipe must be a single shell command
+# line for the `exit 0` to skip the rest of it.
+require-tool = command -v $(1) >/dev/null 2>&1 || { if [ -n "$$CI" ]; then echo "ERROR: $(1) not found, and $@ must not be skipped in CI"; exit 1; fi; echo "SKIP $@: $(1) not found"; exit 0; }
 
 ## Build
 build:
@@ -99,9 +119,44 @@ coverage: test
 	go tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report generated: coverage.html"
 
+## Fail when the total statement coverage of coverage.out is below COVERAGE_MIN.
+## No prerequisite: it gates the profile already there, whether `make test` or
+## `make test-race` wrote it. The END check also catches a `go tool cover` that
+## printed no total (make's shell has no pipefail).
+coverage-check:
+	@test -f coverage.out || { echo "ERROR: coverage.out not found; run 'make test' or 'make test-race' first"; exit 1; }
+	@go tool cover -func=coverage.out | awk -v min="$(COVERAGE_MIN)" ' \
+		$$1 == "total:" { seen = 1; pct = $$NF; sub(/%/, "", pct); \
+			if (pct + 0 < min + 0) { printf "ERROR: total statement coverage %s%% is below COVERAGE_MIN=%s%%\n", pct, min; exit 1 } \
+			printf "Total statement coverage %s%% (COVERAGE_MIN=%s%%)\n", pct, min } \
+		END { if (!seen) { print "ERROR: go tool cover reported no total"; exit 1 } }'
+
+## Known vulnerabilities in the dependency graph, symbol-level (needs network).
+vulncheck:
+	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+
 ## Lint & format
 lint:
 	golangci-lint run ./...
+
+## GitHub Actions workflows: syntax, expressions and (through shellcheck, when it
+## is on the PATH) the run: scripts with actionlint; security audit with zizmor.
+lint-workflows: lint-actionlint lint-zizmor
+
+lint-actionlint:
+	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+
+lint-zizmor:
+	@$(call require-tool,$(firstword $(ZIZMOR))); \
+	set -x; $(ZIZMOR) .
+
+lint-shell:
+	@$(call require-tool,shellcheck); \
+	set -x; shellcheck $(SHELL_SCRIPTS)
+
+lint-docker:
+	@$(call require-tool,hadolint); \
+	set -x; hadolint Dockerfile
 
 fmt:
 	go fmt ./...
@@ -120,11 +175,18 @@ docker-push:
 	docker push $(IMG)
 
 ## Deploy
+# The overlays pin the published image. An IMG given on the command line or in
+# the environment replaces it, so that `make docker-build IMG=x` followed by
+# `make deploy-dev IMG=x` runs the image just built. The default above is not
+# deployed: it only names the local docker-build tag.
+DEPLOY_IMG := $(if $(filter-out file,$(origin IMG)),$(IMG))
+
+# Rendered first, applied second: kubectl never sees the output of a failed render.
 deploy-dev:
-	kustomize build deploy/overlays/dev | kubectl apply -f -
+	manifests="$$(./hack/ci-render-overlay.sh dev $(DEPLOY_IMG))" && printf '%s\n' "$$manifests" | kubectl apply -f -
 
 deploy-prod:
-	kustomize build deploy/overlays/prod | kubectl apply -f -
+	manifests="$$(./hack/ci-render-overlay.sh prod $(DEPLOY_IMG))" && printf '%s\n' "$$manifests" | kubectl apply -f -
 
 undeploy:
 	kustomize build deploy/base | kubectl delete -f -
@@ -153,6 +215,16 @@ verify-structure:
 	@test -d deploy/overlays/dev || (echo "ERROR: deploy/overlays/dev not found" && exit 1)
 	@test -d deploy/overlays/prod || (echo "ERROR: deploy/overlays/prod not found" && exit 1)
 	@echo "Project structure OK"
+
+## The binary must stay free of kubectl and kustomize: fluxcd/pkg/runtime/client,
+## whose impersonator pulls them in, is deliberately not imported (AGENTS.md,
+## "Manager Bootstrap"). Checked on the full dependency graph of cmd/webhook, so
+## a transitive import is caught too.
+verify-deps:
+	@deps="$$(go list -deps ./cmd/webhook)" || exit 1; \
+	bad="$$(printf '%s\n' "$$deps" | grep -E '^(k8s\.io/kubectl|k8s\.io/cli-runtime|sigs\.k8s\.io/kustomize|github\.com/fluxcd/pkg/runtime/client)(/|$$)' || true)"; \
+	if [ -n "$$bad" ]; then echo "ERROR: cmd/webhook must not depend on:"; echo "$$bad"; exit 1; fi; \
+	echo "Dependency graph OK"
 
 verify-build:
 	@echo "Verifying Go compilation..."
@@ -200,8 +272,8 @@ verify-dirty:
 	fi
 	@echo "Working tree clean"
 
-verify: fmt vet tidy generate lint verify-structure verify-build test verify-manifests verify-dirty
+verify: fmt vet tidy generate lint lint-workflows lint-shell lint-docker verify-structure verify-deps verify-build test coverage-check verify-manifests verify-dirty
 	@echo "All verifications passed!"
 
-ci: verify verify-docker test-integration fuzz-smoketest test-e2e
+ci: verify vulncheck verify-docker test-integration fuzz-smoketest test-e2e
 	@echo "CI pipeline completed successfully!"

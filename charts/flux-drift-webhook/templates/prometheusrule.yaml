@@ -1,5 +1,13 @@
 {{- if .Values.prometheusRule.enabled -}}
-{{- $job := printf "%s/%s" .Release.Namespace (include "flux-drift-webhook.fullname" .) -}}
+{{- if and (not .Values.podMonitor.enabled) (not .Values.prometheusRule.job) -}}
+{{- fail "prometheusRule.enabled=true needs a scrape job to watch: keep podMonitor.enabled=true, or set prometheusRule.job to the job label of your own scrape configuration (FluxDriftWebhookDown would otherwise fire forever)" -}}
+{{- end -}}
+{{- /* The job label of the chart's PodMonitor is <namespace>/<name>. */ -}}
+{{- $job := default (printf "%s/%s" .Release.Namespace (include "flux-drift-webhook.fullname" .)) .Values.prometheusRule.job -}}
+{{- /* kube-apiserver labels its admission metrics with the name of the webhook
+entry, kustomize.<name> or helm.<name>. Dots are the only regex metacharacter a
+webhook name can hold; [.] spares a backslash through YAML and PromQL. */ -}}
+{{- $entries := printf "(kustomize|helm)[.]%s" (include "flux-drift-webhook.webhookName" . | replace "." "[.]") -}}
 # The webhook's designed failure mode is silence: failurePolicy Ignore means an
 # outage simply stops denying, and a broken VWC apply leaves protection off with
 # no user-visible symptom. These alerts are the compensating control.
@@ -34,13 +42,82 @@ spec:
               drift protection is likely OFF while this alert fires. Check the
               pods, the PodMonitor and the NetworkPolicy in
               {{ .Release.Namespace }}.
+        - alert: FluxDriftWebhookFailOpen
+          # The one alert that sees a fail-open the way the API server does:
+          # kube-apiserver increments this counter each time a call to the
+          # webhook fails and failurePolicy Ignore lets the request through.
+          # It covers what the webhook's own metrics cannot — pods Running and
+          # scraped but unreachable from the control plane (NetworkPolicy,
+          # firewall, CNI), a caBundle that no longer matches the serving
+          # certificate, calls timing out.
+          #
+          # It needs kube-apiserver scraped by the same Prometheus (the
+          # kube-prometheus-stack default): without that series the expression
+          # returns nothing and the alert stays silent. The counter is ALPHA
+          # in Kubernetes.
+          #
+          # The window is shorter than `for`, so one burst of failed calls (a
+          # pod killed mid-request, a node lost) ages out before the alert can
+          # fire: calls have to keep failing for 20m.
+          expr: >-
+            sum by (name) (increase(apiserver_admission_webhook_fail_open_count{type="validating",name=~{{ $entries | quote }}}[15m])) > 0
+          for: 20m
+          labels:
+            severity: warning
+          annotations:
+            summary: Admission requests are bypassing drift prevention
+            description: >-
+              kube-apiserver has been failing to call
+              {{ include "flux-drift-webhook.fullname" . }} for 20m and
+              admitted those requests unchecked (failurePolicy Ignore). If
+              FluxDriftWebhookDown is not firing the pods are up but the
+              control plane cannot use them: check that it can reach port
+              {{ .Values.ports.webhook }} of the pods (NetworkPolicy,
+              firewall), that the caBundle matches the serving certificate,
+              and the webhook latency.
+        - alert: FluxDriftWebhookFailClosed
+          # Twin of FluxDriftWebhookFailOpen under failurePolicy Fail: the same
+          # failed calls reject the request instead of admitting it, so writes
+          # to Flux-labelled objects are refused — Flux's own included — while
+          # every other alert here stays green. Never fires under the default
+          # failurePolicy Ignore (the API server counts no rejection then).
+          expr: >-
+            sum by (name) (increase(apiserver_admission_webhook_rejection_count{type="validating",error_type="calling_webhook_error",name=~{{ $entries | quote }}}[15m])) > 0
+          for: 20m
+          labels:
+            severity: critical
+          annotations:
+            summary: Writes to Flux-managed objects are rejected, the webhook cannot be called
+            description: >-
+              kube-apiserver has been failing to call
+              {{ include "flux-drift-webhook.fullname" . }} for 20m and
+              rejected those requests (failurePolicy Fail): writes to
+              Flux-labelled objects fail, Flux reconciliations included. Check
+              that the control plane can reach port {{ .Values.ports.webhook }}
+              of the pods (NetworkPolicy, firewall), that the caBundle matches
+              the serving certificate, and the webhook latency.
         - alert: FluxDriftWebhookConfigUpdateFailing
           # The controller re-applies the ValidatingWebhookConfiguration on
           # --vwc-resync-interval; persistent errors mean the VWC may not match
           # the intended rules and protection may be silently disarmed.
+          #
+          # config_sync_success is set by the controller only, and with leader
+          # election the controller runs on the leader only: every other
+          # replica exports the initial 0 for as long as it lives. Hence max
+          # ("at least one replica reports a successful apply"), never a
+          # per-series comparison, which fires on every non-leader of a healthy
+          # install. A pod that loses the lease exits, so no stale 1 outlives
+          # its leader; without leader election every replica reports its own
+          # applies and max still holds.
+          #
+          # The second clause catches errors that keep recurring while some
+          # applies succeed (the gauge then flaps and never stays at 0). Its
+          # window is shorter than `for`, so a one-off burst of retries — an
+          # API server restart — ages out before the alert can fire.
           expr: >-
-            flux_drift_webhook_config_sync_success == 0
-            or sum(rate(flux_drift_webhook_config_updates_total{status="error"}[15m])) > 0
+            max by (namespace, job) (flux_drift_webhook_config_sync_success) == 0
+            or
+            sum by (namespace, job) (increase(flux_drift_webhook_config_updates_total{status="error"}[5m])) > 0
           for: 10m
           labels:
             severity: critical
@@ -54,8 +131,9 @@ spec:
         - alert: FluxDriftWebhookCABundleMissing
           # Fires when any webhook entry on the managed VWC lacks a caBundle:
           # TLS fails on every admission call (fail-open under failurePolicy
-          # Ignore, or cluster-wide write outage under Fail).
-          expr: flux_drift_webhook_vwc_cabundle_valid == 0
+          # Ignore, or cluster-wide write outage under Fail). A leader-only
+          # gauge like config_sync_success above, hence max.
+          expr: max by (namespace, job) (flux_drift_webhook_vwc_cabundle_valid) == 0
           for: 5m
           labels:
             severity: critical

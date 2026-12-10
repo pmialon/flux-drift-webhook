@@ -2,11 +2,14 @@
 {{- fail "certManager.enabled=false requires tls.caBundle (and tls.secretName) to be set" -}}
 {{- end -}}
 {{- /* The exclusion list must stay BYTE-IDENTICAL to what the controller
-applies (excludedNamespaces() dedups extras against the built-ins and
-themselves; the selector is atomic under SSA, so any difference makes the two
-appliers churn forever). Same algorithm here. */ -}}
+applies: the selector is atomic under SSA, so any difference makes the two
+appliers churn forever (and fails a Helm 4 upgrade on a field conflict). Same
+algorithm as config.BuildExcludedNamespaces: the built-ins, then the release
+namespace, the Flux namespace and the extras, each only when not already
+listed — a release in kube-system must not list it twice. */ -}}
 {{- $fluxNS := default "flux-system" .Values.config.fluxNamespace -}}
-{{- $excludedNS := list "kube-system" "kube-public" "kube-node-lease" .Release.Namespace -}}
+{{- $excludedNS := list "kube-system" "kube-public" "kube-node-lease" -}}
+{{- if not (has .Release.Namespace $excludedNS) -}}{{- $excludedNS = append $excludedNS .Release.Namespace -}}{{- end -}}
 {{- if not (has $fluxNS $excludedNS) -}}{{- $excludedNS = append $excludedNS $fluxNS -}}{{- end -}}
 {{- range .Values.webhook.extraExcludedNamespaces -}}
 {{- if not (has . $excludedNS) -}}{{- $excludedNS = append $excludedNS . -}}{{- end -}}
@@ -58,12 +61,18 @@ webhooks:
     rules:
       - apiGroups: ["*"]
         apiVersions: ["*"]
-        resources: ["*"]
+        resources: ["*", "*/status", "*/finalize"]
         scope: "*"
         operations: ["CREATE", "UPDATE", "DELETE"]
     matchConditions:
       - name: exclude-admissionregistration.k8s.io
         expression: 'request.resource.group != "admissionregistration.k8s.io"'
+      - name: subresource-changes-metadata
+        expression: >-
+          !has(request.subResource) || request.subResource == "" ||
+          (request.operation == "UPDATE" &&
+          ["labels", "annotations", "ownerReferences", "finalizers"].exists(f,
+          (f in object.metadata ? object.metadata[f] : null) != (f in oldObject.metadata ? oldObject.metadata[f] : null)))
     failurePolicy: {{ .Values.webhook.failurePolicy }}
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
     sideEffects: None
@@ -91,12 +100,18 @@ webhooks:
     rules:
       - apiGroups: ["*"]
         apiVersions: ["*"]
-        resources: ["*"]
+        resources: ["*", "*/status", "*/finalize"]
         scope: "*"
         operations: ["CREATE", "UPDATE", "DELETE"]
     matchConditions:
       - name: exclude-admissionregistration.k8s.io
         expression: 'request.resource.group != "admissionregistration.k8s.io"'
+      - name: subresource-changes-metadata
+        expression: >-
+          !has(request.subResource) || request.subResource == "" ||
+          (request.operation == "UPDATE" &&
+          ["labels", "annotations", "ownerReferences", "finalizers"].exists(f,
+          (f in object.metadata ? object.metadata[f] : null) != (f in oldObject.metadata ? oldObject.metadata[f] : null)))
     failurePolicy: {{ .Values.webhook.failurePolicy }}
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
     sideEffects: None

@@ -24,108 +24,68 @@ import (
 	"github.com/pmialon/flux-drift-webhook/internal/config"
 )
 
-func TestIsFluxController(t *testing.T) {
+func TestParseServiceAccount(t *testing.T) {
 	saGroups := []string{"system:serviceaccounts", "system:serviceaccounts:flux-system", "system:authenticated"}
 
 	tests := []struct {
-		name          string
-		username      string
-		groups        []string
-		fluxNamespace string
-		want          bool
+		name     string
+		username string
+		groups   []string
+		wantNS   string
+		wantName string
+		wantOK   bool
 	}{
 		{
-			name:          "kustomize-controller",
-			username:      "system:serviceaccount:flux-system:kustomize-controller",
-			groups:        saGroups,
-			fluxNamespace: "flux-system",
-			want:          true,
+			name:     "service account",
+			username: "system:serviceaccount:flux-system:kustomize-controller",
+			groups:   saGroups,
+			wantNS:   "flux-system",
+			wantName: "kustomize-controller",
+			wantOK:   true,
 		},
 		{
-			name:          "helm-controller",
-			username:      "system:serviceaccount:flux-system:helm-controller",
-			groups:        saGroups,
-			fluxNamespace: "flux-system",
-			want:          true,
+			name:     "service account of another namespace",
+			username: "system:serviceaccount:kafka:flux-reconciler",
+			groups:   []string{"system:serviceaccounts", "system:serviceaccounts:kafka"},
+			wantNS:   "kafka",
+			wantName: "flux-reconciler",
+			wantOK:   true,
 		},
 		{
-			name:          "source-controller",
-			username:      "system:serviceaccount:flux-system:source-controller",
-			groups:        saGroups,
-			fluxNamespace: "flux-system",
-			want:          true,
+			name:     "regular user",
+			username: "admin@example.com",
+			groups:   []string{"system:authenticated"},
 		},
 		{
-			name:          "wrong namespace",
-			username:      "system:serviceaccount:other-ns:kustomize-controller",
-			groups:        []string{"system:serviceaccounts", "system:serviceaccounts:other-ns"},
-			fluxNamespace: "flux-system",
-			want:          false,
+			name: "empty username",
 		},
 		{
-			name:          "tenant reconciler SA is not a core controller",
-			username:      "system:serviceaccount:kafka:flux-reconciler",
-			groups:        []string{"system:serviceaccounts", "system:serviceaccounts:kafka"},
-			fluxNamespace: "flux-system",
-			want:          false,
+			name:     "extra colons in username",
+			username: "system:serviceaccount:flux-system:kustomize-controller:extra",
+			groups:   saGroups,
 		},
 		{
-			name:          "unknown service account",
-			username:      "system:serviceaccount:flux-system:unknown-controller",
-			groups:        saGroups,
-			fluxNamespace: "flux-system",
-			want:          false,
+			name:     "prefix only",
+			username: "system:serviceaccount:",
+			groups:   saGroups,
 		},
 		{
-			name:          "regular user",
-			username:      "admin@example.com",
-			groups:        []string{"system:authenticated"},
-			fluxNamespace: "flux-system",
-			want:          false,
+			name:     "SA username without SA group rejects",
+			username: "system:serviceaccount:flux-system:kustomize-controller",
+			groups:   []string{"system:authenticated"},
 		},
 		{
-			name:          "empty username",
-			username:      "",
-			fluxNamespace: "flux-system",
-			want:          false,
-		},
-		{
-			name:          "extra colons in username",
-			username:      "system:serviceaccount:flux-system:kustomize-controller:extra",
-			groups:        saGroups,
-			fluxNamespace: "flux-system",
-			want:          false,
-		},
-		{
-			name:          "prefix only",
-			username:      "system:serviceaccount:",
-			fluxNamespace: "flux-system",
-			want:          false,
-		},
-		{
-			name:          "SA username without SA group rejects",
-			username:      "system:serviceaccount:flux-system:kustomize-controller",
-			groups:        []string{"system:authenticated"},
-			fluxNamespace: "flux-system",
-			want:          false,
-		},
-		{
-			name:          "nil groups rejects",
-			username:      "system:serviceaccount:flux-system:kustomize-controller",
-			groups:        nil,
-			fluxNamespace: "flux-system",
-			want:          false,
+			name:     "nil groups rejects",
+			username: "system:serviceaccount:flux-system:kustomize-controller",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			userInfo := authenticationv1.UserInfo{
-				Username: tt.username,
-				Groups:   tt.groups,
-			}
-			if got := IsFluxController(userInfo, tt.fluxNamespace); got != tt.want {
-				t.Errorf("IsFluxController() = %v, want %v", got, tt.want)
+			ns, name, ok := ParseServiceAccount(authenticationv1.UserInfo{Username: tt.username, Groups: tt.groups})
+			if ns != tt.wantNS || name != tt.wantName || ok != tt.wantOK {
+				t.Errorf("ParseServiceAccount() = (%q, %q, %v), want (%q, %q, %v)",
+					ns, name, ok, tt.wantNS, tt.wantName, tt.wantOK)
 			}
 		})
 	}
@@ -303,5 +263,15 @@ func TestIsOwningFluxController(t *testing.T) {
 				t.Errorf("IsOwningFluxController(%q, %q) = %v, want %v", tt.username, tt.managedBy, got, tt.want)
 			}
 		})
+	}
+
+	// The username alone is not enough: without the system:serviceaccounts
+	// group the identity is not a service account at all.
+	noGroup := authenticationv1.UserInfo{
+		Username: "system:serviceaccount:flux-system:kustomize-controller",
+		Groups:   []string{"system:authenticated"},
+	}
+	if IsOwningFluxController(noGroup, "flux-system", ManagedByKustomization) {
+		t.Error("IsOwningFluxController() = true for a service-account username without the service-account group")
 	}
 }

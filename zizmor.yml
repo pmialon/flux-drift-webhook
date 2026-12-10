@@ -1,0 +1,11 @@
+# zizmor configuration (https://docs.zizmor.sh/configuration/), read by
+# `make lint-zizmor` and by the workflow-lint job.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Every action is pinned by commit SHA (the implicit "*": hash-pin
+        # rule), with one exception that cannot be: the SLSA generator must be
+        # referenced by its full vX.Y.Z tag. Its provenance names that ref as
+        # the trusted builder, and it refuses to run from a commit SHA.
+        slsa-framework/slsa-github-generator/*: ref-pin

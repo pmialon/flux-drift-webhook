@@ -1,11 +1,22 @@
 version: 2
 
+# Version updates wait a week after an upstream release (cooldown): a version
+# that is yanked or found compromised within days of its publication is never
+# proposed. Security updates are not delayed by it.
+#
+# No ecosystem below sees these pins; they are bumped by hand: the tool
+# versions in the Makefile, in the workflows (govulncheck, golangci-lint,
+# kubeconform, kustomize, the registry service image) and in
+# hack/release/install-tools.sh, and the vendored e2e manifests
+# (`make e2e-vendor`).
 updates:
   - package-ecosystem: "gomod"
     labels: ["dependencies"]
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       flux-deps:
         patterns:
@@ -29,6 +40,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       ci:
         patterns:
@@ -38,7 +51,17 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       docker:
         patterns:
           - "*"
+  # The chart's `helm test` image (tests.image in values.yaml).
+  - package-ecosystem: "helm"
+    labels: ["dependencies"]
+    directory: "/charts/flux-drift-webhook"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7

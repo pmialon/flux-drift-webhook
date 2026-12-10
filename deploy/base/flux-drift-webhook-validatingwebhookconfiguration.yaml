@@ -36,12 +36,18 @@ webhooks:
     rules:
       - apiGroups: ["*"]
         apiVersions: ["*"]
-        resources: ["*"]
+        resources: ["*", "*/status", "*/finalize"]
         scope: "*"
         operations: ["CREATE", "UPDATE", "DELETE"]
     matchConditions:
       - name: exclude-admissionregistration.k8s.io
         expression: 'request.resource.group != "admissionregistration.k8s.io"'
+      - name: subresource-changes-metadata
+        expression: >-
+          !has(request.subResource) || request.subResource == "" ||
+          (request.operation == "UPDATE" &&
+          ["labels", "annotations", "ownerReferences", "finalizers"].exists(f,
+          (f in object.metadata ? object.metadata[f] : null) != (f in oldObject.metadata ? oldObject.metadata[f] : null)))
     failurePolicy: Ignore
     timeoutSeconds: 3
     sideEffects: None
@@ -66,12 +72,18 @@ webhooks:
     rules:
       - apiGroups: ["*"]
         apiVersions: ["*"]
-        resources: ["*"]
+        resources: ["*", "*/status", "*/finalize"]
         scope: "*"
         operations: ["CREATE", "UPDATE", "DELETE"]
     matchConditions:
       - name: exclude-admissionregistration.k8s.io
         expression: 'request.resource.group != "admissionregistration.k8s.io"'
+      - name: subresource-changes-metadata
+        expression: >-
+          !has(request.subResource) || request.subResource == "" ||
+          (request.operation == "UPDATE" &&
+          ["labels", "annotations", "ownerReferences", "finalizers"].exists(f,
+          (f in object.metadata ? object.metadata[f] : null) != (f in oldObject.metadata ? oldObject.metadata[f] : null)))
     failurePolicy: Ignore
     timeoutSeconds: 3
     sideEffects: None

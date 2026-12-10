@@ -19,7 +19,7 @@ limitations under the License.
 package metrics
 
 import (
-	"time"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -34,6 +34,17 @@ const (
 	labelNewOwner      = "new_owner"
 )
 
+// maxOwnershipConflictSeries caps the owner pairs tracked by
+// flux_drift_webhook_ownership_conflicts_total. Both owner labels come from
+// the Flux labels of the denied request, which a tenant reconciler is free to
+// set to any value: uncapped, a loop of denied UPDATEs grows the registry until
+// the pod is OOM-killed — and failurePolicy Ignore then fails open. Conflicts
+// beyond the cap are counted under overflowOwner. A healthy cluster has none.
+const (
+	maxOwnershipConflictSeries = 256
+	overflowOwner              = "<overflow>"
+)
+
 // Metrics holds the Prometheus collectors exposed by the webhook.
 type Metrics struct {
 	requestsTotal           *prometheus.CounterVec
@@ -44,6 +55,9 @@ type Metrics struct {
 	configSyncSuccess       prometheus.Gauge
 	vwcCABundleValid        prometheus.Gauge
 	ownerLookupErrorsTotal  *prometheus.CounterVec
+
+	conflictMu     sync.Mutex
+	conflictSeries map[[3]string]struct{}
 }
 
 // NewMetrics creates the webhook metrics and registers them with the
@@ -78,9 +92,9 @@ func NewMetricsWithRegistry(reg prometheus.Registerer) *Metrics {
 					"labels flipped between two reconcilers (dual/multiple ownership)",
 			},
 			// Labels are the conflicting Flux owners ("<namespace>/<name>") and the
-			// resource kind — all bounded by the number of Flux objects, not by
-			// resource count. The series stay at zero (and absent) in a healthy
-			// cluster, so cardinality is self-limiting to the actual conflicts.
+			// resource kind. The series are absent in a healthy cluster; the
+			// owner pairs are capped (maxOwnershipConflictSeries) because they
+			// are requester-controlled.
 			[]string{labelKind, labelPreviousOwner, labelNewOwner},
 		),
 		latencySeconds: prometheus.NewHistogramVec(
@@ -168,12 +182,27 @@ func (m *Metrics) RecordDenial(operation, kind string) {
 // RecordOwnershipConflict increments the ownership-conflict counter for a
 // resource kind whose Flux owner labels flipped from previousOwner to newOwner
 // (both "<namespace>/<name>"). This surfaces dual/multiple ownership: two Flux
-// reconcilers fighting over the same resource. Nil-safe.
+// reconcilers fighting over the same resource. Once maxOwnershipConflictSeries
+// distinct conflicts are tracked, further new ones are counted with both
+// owners set to overflowOwner. Nil-safe.
 func (m *Metrics) RecordOwnershipConflict(kind, previousOwner, newOwner string) {
 	if m == nil || m.ownershipConflictsTotal == nil {
 		return
 	}
-	m.ownershipConflictsTotal.WithLabelValues(sanitizeKind(kind), previousOwner, newOwner).Inc()
+	series := [3]string{sanitizeKind(kind), previousOwner, newOwner}
+	m.conflictMu.Lock()
+	if m.conflictSeries == nil {
+		m.conflictSeries = make(map[[3]string]struct{})
+	}
+	if _, tracked := m.conflictSeries[series]; !tracked {
+		if len(m.conflictSeries) < maxOwnershipConflictSeries {
+			m.conflictSeries[series] = struct{}{}
+		} else {
+			series[1], series[2] = overflowOwner, overflowOwner
+		}
+	}
+	m.conflictMu.Unlock()
+	m.ownershipConflictsTotal.WithLabelValues(series[:]...).Inc()
 }
 
 // RecordOwnerLookupError increments the owner-lookup failure counter for the
@@ -222,31 +251,14 @@ func (m *Metrics) SetCABundleValid(valid bool) {
 	m.vwcCABundleValid.Set(0)
 }
 
-// Timer measures the latency of a single admission request.
-type Timer struct {
-	start     time.Time
-	histogram *prometheus.HistogramVec
-	operation string
-}
-
-// StartTimer returns a running Timer for the given operation. Nil-safe.
-func (m *Metrics) StartTimer(operation string) *Timer {
+// StartTimer returns a running timer whose ObserveDuration records the
+// admission latency for the given operation. Nil-safe: without metrics the
+// timer observes nothing.
+func (m *Metrics) StartTimer(operation string) *prometheus.Timer {
 	if m == nil || m.latencySeconds == nil {
-		return &Timer{}
+		return prometheus.NewTimer(nil)
 	}
-	return &Timer{
-		start:     time.Now(),
-		histogram: m.latencySeconds,
-		operation: sanitizeOperation(operation),
-	}
-}
-
-// ObserveDuration records the elapsed time since the Timer was started.
-func (t *Timer) ObserveDuration() {
-	if t == nil || t.histogram == nil {
-		return
-	}
-	t.histogram.WithLabelValues(t.operation).Observe(time.Since(t.start).Seconds())
+	return prometheus.NewTimer(m.latencySeconds.WithLabelValues(sanitizeOperation(operation)))
 }
 
 // sanitizeOperation bounds the Prometheus operation label to the four standard

@@ -2,35 +2,25 @@ version: 2
 
 project_name: flux-drift-webhook
 
-# The container image is built and pushed by the release workflow (Docker Buildx),
-# not by GoReleaser.
+# GoReleaser only assembles the GitHub release. The image and the chart are
+# built, signed and verified by .github/workflows/release.yaml before it runs.
 builds:
   - skip: true
 
-# NOTE on templates: the image is pushed by docker/metadata-action with
-# `type=semver,pattern={{version}}`, which strips the leading "v" — the tag is
-# 0.1.0, not v0.1.0. Use GoReleaser's .Version (also stripped) rather than .Tag
-# (the raw git ref) anywhere an image reference is rendered.
 release:
+  # Created as a draft: the workflow publishes it itself, once the version tags
+  # have been added to the verified digests. A failure in between leaves
+  # nothing public behind, and re-running the job replaces the draft instead
+  # of piling a second one on top.
+  draft: true
+  replace_existing_draft: true
   extra_files:
     - glob: output/*.yaml
   prerelease: auto
-  footer: |
-    ## Container image
-
-    - `ghcr.io/pmialon/flux-drift-webhook:{{ .Version }}`
-
-    Supported architectures: `linux/amd64`, `linux/arm64`.
-
-    The image is built on a GitHub-hosted runner and signed with cosign (keyless, GitHub OIDC),
-    with an SBOM and SLSA provenance attached. Verify it with:
-
-    ```
-    cosign verify \
-      --certificate-identity-regexp "^https://github.com/pmialon/flux-drift-webhook/.github/workflows/release.yaml@refs/tags/v.*$" \
-      --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-      ghcr.io/pmialon/flux-drift-webhook:{{ .Version }}
-    ```
+  # No footer here: hack/release/release-notes.sh writes it (image and chart by
+  # digest, verification commands) and the workflow passes it with
+  # --release-footer. GoReleaser does not render a footer template in
+  # --snapshot mode, so a templated one could not be rehearsed by the dry-run.
 
 changelog:
   use: github-native

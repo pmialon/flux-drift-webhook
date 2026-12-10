@@ -46,7 +46,7 @@ func TestStripOwnerForCache(t *testing.T) {
 		"spec": map[string]any{
 			"serviceAccountName": "flux-reconciler",
 			"ignore":             []any{map[string]any{"paths": []any{"/spec/replicas"}}},
-			"driftDetection":     map[string]any{"ignore": []any{map[string]any{"paths": []any{"/spec/replicas"}}}},
+			"driftDetection":     map[string]any{"mode": "enabled", "ignore": []any{map[string]any{"paths": []any{"/spec/replicas"}}}},
 			"path":               "./apps",
 			"interval":           "10m",
 			"patches":            []any{map[string]any{"patch": "very large strategic merge patch"}},
@@ -57,6 +57,7 @@ func TestStripOwnerForCache(t *testing.T) {
 			"conditions": []any{map[string]any{"type": "Ready", "status": "True", "message": "Applied revision"}},
 		},
 	}}
+	untouched := fat.DeepCopy()
 
 	out, err := StripOwnerForCache(fat)
 	if err != nil {
@@ -67,10 +68,9 @@ func TestStripOwnerForCache(t *testing.T) {
 		t.Fatalf("StripOwnerForCache() returned %T, want *unstructured.Unstructured", out)
 	}
 
-	// Input metadata must not be mutated in place.
-	origMeta := fat.Object["metadata"].(map[string]any)
-	if _, exists := origMeta["managedFields"]; !exists {
-		t.Error("StripOwnerForCache mutated caller's metadata map in place")
+	// The input is the informer's object: it must not be mutated in place.
+	if !reflect.DeepEqual(fat, untouched) {
+		t.Error("StripOwnerForCache mutated its input")
 	}
 
 	want := map[string]any{
@@ -85,11 +85,11 @@ func TestStripOwnerForCache(t *testing.T) {
 		},
 		"spec": map[string]any{
 			"serviceAccountName": "flux-reconciler",
-			"ignore":             []any{map[string]any{"paths": []any{"/spec/replicas"}}},
-			"driftDetection":     map[string]any{"ignore": []any{map[string]any{"paths": []any{"/spec/replicas"}}}},
+			"ignore":             `[{"paths":["/spec/replicas"]}]`,
+			"driftDetection":     map[string]any{"ignore": `[{"paths":["/spec/replicas"]}]`},
 		},
 		"status": map[string]any{
-			"inventory": map[string]any{"entries": []any{map[string]any{"id": "default_app_apps_Deployment", "v": "v1"}}},
+			"inventory": "\ndefault_app_apps_Deployment\n",
 		},
 	}
 	if !reflect.DeepEqual(slim.Object, want) {
@@ -143,11 +143,15 @@ func TestCacheOptions(t *testing.T) {
 		t.Errorf("CacheOptions().ByObject must stay empty (its keys are REST-mapped at construction and fail on absent CRDs), got %d entries", len(opts.ByObject))
 	}
 
-	for _, gvk := range ownerGVKs() {
+	for _, kind := range fluxOwnerKinds {
+		gvk := kind.gvk
 		owner := &unstructured.Unstructured{Object: map[string]any{
 			"metadata": map[string]any{"name": "o", "namespace": "ns", "managedFields": []any{map[string]any{}}},
 			"spec":     map[string]any{"serviceAccountName": "sa", "path": "./big"},
-			"status":   map[string]any{"inventory": map[string]any{"entries": []any{}}, "conditions": []any{map[string]any{}}},
+			"status": map[string]any{
+				"inventory":  map[string]any{"entries": []any{map[string]any{"id": "ns_app_apps_Deployment", "v": "v1"}}},
+				"conditions": []any{map[string]any{}},
+			},
 		}}
 		owner.SetGroupVersionKind(gvk)
 		out, err := opts.DefaultTransform(owner)
@@ -158,7 +162,7 @@ func TestCacheOptions(t *testing.T) {
 		if _, found, _ := unstructured.NestedString(slim.Object, "spec", "path"); found {
 			t.Errorf("%s: spec.path survived the transform — owners are cached full-size", gvk.Kind)
 		}
-		if _, found, _ := unstructured.NestedMap(slim.Object, "status", "inventory"); !found {
+		if inventory, _, _ := unstructured.NestedString(slim.Object, "status", "inventory"); !inventoryContains(inventory, "ns_app_apps_Deployment") {
 			t.Errorf("%s: status.inventory was stripped — the CREATE veto would always fail closed", gvk.Kind)
 		}
 		if slim.GetManagedFields() != nil {

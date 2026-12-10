@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -114,9 +115,9 @@ func assertWebhookEntry(t *testing.T, wh admissionregistrationv1.ValidatingWebho
 	} else if wh.Rules[0].APIGroups[0] != "*" {
 		t.Errorf("entry %s: rule APIGroups = %v, want [*]", wh.Name, wh.Rules[0].APIGroups)
 	}
-	if len(wh.MatchConditions) != len(config.ExcludedGroups()) {
-		t.Errorf("entry %s: expected %d match conditions, got %d",
-			wh.Name, len(config.ExcludedGroups()), len(wh.MatchConditions))
+	if want := len(config.ExcludedGroups()) + 1; len(wh.MatchConditions) != want {
+		t.Errorf("entry %s: expected %d match conditions (excluded groups + sub-resource filter), got %d",
+			wh.Name, want, len(wh.MatchConditions))
 	}
 	// The safety-critical fields must be part of the apply: a VWC recreated
 	// from scratch after an out-of-band delete would otherwise get the
@@ -303,14 +304,10 @@ func TestExcludedNamespaces(t *testing.T) {
 				FluxNamespace:           tt.fluxNS,
 				ExtraExcludedNamespaces: tt.extras,
 			}
-			got := r.excludedNamespaces()
-			if len(got) != len(tt.want) {
-				t.Fatalf("excludedNamespaces() = %v, want %v", got, tt.want)
-			}
-			for i := range tt.want {
-				if got[i] != tt.want[i] {
-					t.Errorf("excludedNamespaces()[%d] = %q, want %q", i, got[i], tt.want[i])
-				}
+			got := r.buildWebhookEntry("kustomize.test", config.KustomizeLabelName, nil).
+				NamespaceSelector.MatchExpressions[0].Values
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("namespaceSelector values = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -365,11 +362,18 @@ func TestWildcardRules(t *testing.T) {
 	}{
 		{"APIGroups", rule.APIGroups},
 		{"APIVersions", rule.APIVersions},
-		{"Resources", rule.Resources},
 	} {
 		if len(tc.got) != 1 || tc.got[0] != "*" {
 			t.Errorf("%s = %v, want [*]", tc.field, tc.got)
 		}
+	}
+
+	// "*" selects every resource but no sub-resource. The two through which
+	// the API server stores metadata on the parent must be named, or a
+	// `patch <resource>/status` rewrites labels, annotations and
+	// ownerReferences without the webhook ever being called.
+	if want := []string{"*", "*/status", "*/finalize"}; !slices.Equal(rule.Resources, want) {
+		t.Errorf("Resources = %v, want %v", rule.Resources, want)
 	}
 
 	// Cluster-scoped Flux-managed objects must stay covered; Namespaced scope
@@ -394,13 +398,17 @@ func TestWildcardRules(t *testing.T) {
 }
 
 func TestMatchConditions(t *testing.T) {
-	t.Run("one condition per excluded group", func(t *testing.T) {
+	t.Run("one condition per excluded group, then the sub-resource filter", func(t *testing.T) {
 		r := &WebhookConfigReconciler{}
 		excluded := config.ExcludedGroups()
 
 		got := matchConditions()
-		if len(got) != len(excluded) {
-			t.Fatalf("matchConditions() returned %d conditions, want %d (one per excluded group)", len(got), len(excluded))
+		if len(got) != len(excluded)+1 {
+			t.Fatalf("matchConditions() returned %d conditions, want %d (one per excluded group + the sub-resource filter)",
+				len(got), len(excluded)+1)
+		}
+		if last := got[len(got)-1]; last.Expression != subresourceMetadataExpression {
+			t.Errorf("last condition = %q, want the sub-resource filter", last.Expression)
 		}
 		for i, group := range excluded {
 			wantExpr := `request.resource.group != "` + group + `"`
@@ -418,10 +426,21 @@ func TestMatchConditions(t *testing.T) {
 			r.buildWebhookEntry("kustomize.test", "kustomize.toolkit.fluxcd.io/name", wildcardRules()),
 			r.buildWebhookEntry("helm.test", "helm.toolkit.fluxcd.io/name", wildcardRules()),
 		} {
-			if len(entry.MatchConditions) != len(excluded) {
+			if len(entry.MatchConditions) != len(got) {
 				t.Errorf("entry %q carries %d match conditions, want %d",
-					entry.Name, len(entry.MatchConditions), len(excluded))
+					entry.Name, len(entry.MatchConditions), len(got))
 			}
+		}
+	})
+
+	t.Run("names are unique", func(t *testing.T) {
+		// The API server rejects a webhook whose match conditions share a name.
+		seen := map[string]bool{}
+		for _, c := range matchConditions() {
+			if seen[c.Name] {
+				t.Errorf("duplicate match condition name %q", c.Name)
+			}
+			seen[c.Name] = true
 		}
 	})
 
@@ -644,7 +663,7 @@ func TestSetupWithManagerAndEdgeHelpers(t *testing.T) {
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
-		Controller:             crconfig.Controller{SkipNameValidation: ptr(true)},
+		Controller:             crconfig.Controller{SkipNameValidation: new(true)},
 	})
 	if err != nil {
 		t.Fatalf("NewManager() error = %v", err)

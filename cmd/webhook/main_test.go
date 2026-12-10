@@ -21,7 +21,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -506,14 +505,6 @@ func TestValidateOptions(t *testing.T) {
 	})
 }
 
-func TestBuildEffectiveExcludedNamespaces(t *testing.T) {
-	got := buildEffectiveExcludedNamespaces("flux-drift-webhook-system", "flux-system", []string{"ci", "flux-system"})
-	want := []string{"kube-system", "kube-public", "kube-node-lease", "flux-drift-webhook-system", "flux-system", "ci"}
-	if !slices.Equal(got, want) {
-		t.Errorf("buildEffectiveExcludedNamespaces() = %v, want %v", got, want)
-	}
-}
-
 func TestFormatVersion(t *testing.T) {
 	got := formatVersion()
 	if !strings.Contains(got, "flux-drift-webhook") || !strings.Contains(got, version) || !strings.Contains(got, commit) {
@@ -530,6 +521,9 @@ func TestParseOptionsFrom_DefaultsAndFlags(t *testing.T) {
 		}
 		if opts.fluxNamespace != config.FluxNamespaceDefault || opts.webhookServicePort != 443 || opts.shutdownDelay != config.DefaultShutdownDelay {
 			t.Errorf("unexpected defaults: fluxNS=%q port=%d shutdownDelay=%v", opts.fluxNamespace, opts.webhookServicePort, opts.shutdownDelay)
+		}
+		if opts.metricsAddr != ":8080" || opts.kubeAPIQPS != 50 {
+			t.Errorf("unexpected defaults: metricsAddr=%q kubeAPIQPS=%v", opts.metricsAddr, opts.kubeAPIQPS)
 		}
 	})
 

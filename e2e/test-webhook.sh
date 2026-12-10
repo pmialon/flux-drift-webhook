@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Integration test script for flux-drift-webhook running in audit-only mode.
-# Exercises every decision path by creating test resources and checking for
-# audit warnings (kubectl stderr) and webhook logs.
+#
+# Audit mode refuses nothing, so the outcome of a request says nothing here.
+# Each test checks what the webhook made of it instead: whether kubectl got the
+# audit warning, and which decision the webhook recorded (its decision counter,
+# read from every pod's /metrics). A request that must not reach the webhook at
+# all is checked the same way — the decision the handler would have recorded
+# must not move. See lib.sh for why the warning alone is not enough.
 #
 # Prerequisites:
-#   - kubectl configured with access to the target cluster
+#   - kubectl pointing at a kind cluster (E2E_ALLOW_NON_KIND=true for any other)
+#   - curl on the host
 #   - Webhook deployed in flux-system namespace with --audit-only=true
 #   - VWC namespaceSelector excludes kube-system, kube-public, kube-node-lease, flux-system
 #
@@ -14,12 +20,16 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
 TEST_NS="drift-webhook-test"
+TEARDOWN_NS="drift-webhook-test-teardown"
+CS_NS="drift-webhook-test-clusterscope"
 WEBHOOK_DEPLOY="flux-drift-webhook"
-WEBHOOK_NS="flux-system"
 WEBHOOK_CONTAINER="webhook"
-AUDIT_MARKER="AUDIT MODE: This operation would be BLOCKED"
-TMPDIR_TEST=$(mktemp -d)
+HEALTH_PORT=8081
 
 # T12 (readiness gate) settings.
 WEBHOOK_CLUSTERROLE="${WEBHOOK_CLUSTERROLE:-flux-drift-webhook}"
@@ -28,73 +38,14 @@ WEBHOOK_CLUSTERROLE="${WEBHOOK_CLUSTERROLE:-flux-drift-webhook}"
 # resourceVersion and is rejected as a conflict.
 NS_VERBS_BACKUP="${TMPDIR_TEST}/ns-verbs.json"
 NS_RULE_INDEX="${TMPDIR_TEST}/ns-rule-index"
-# Local port for the /readyz port-forward; empty (default) asks kubectl to bind
-# an ephemeral loopback port so parallel/local runs never collide on 18081.
-READYZ_LOCAL_PORT="${READYZ_LOCAL_PORT:-}"
 # How long the replacement pod must stay not-Ready for the gate to be proven.
 # Comfortably above a healthy startup (~10s) so the assertion is not a race.
 READY_GATE_SECONDS="${READY_GATE_SECONDS:-45}"
 NEW_POD=""
 
-# Counters
-PASS=0
-FAIL=0
-TOTAL=0
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-log()  { echo "[$(date +'%H:%M:%S')] $*"; }
-pass() { ((PASS++)) || true; ((TOTAL++)) || true; log "  PASS: $1"; }
-fail() { ((FAIL++)) || true; ((TOTAL++)) || true; log "  FAIL: $1"; }
-
-# run_kubectl_file applies a manifest file and captures stdout+stderr.
-# Sets KUBECTL_STDOUT, KUBECTL_STDERR, KUBECTL_RC.
-run_kubectl_file() {
-    local manifest="$1"
-    local tmpout="${TMPDIR_TEST}/stdout"
-    local tmperr="${TMPDIR_TEST}/stderr"
-    set +e
-    kubectl apply -f "${manifest}" >"${tmpout}" 2>"${tmperr}"
-    KUBECTL_RC=$?
-    set -e
-    KUBECTL_STDOUT=$(cat "${tmpout}")
-    KUBECTL_STDERR=$(cat "${tmperr}")
-}
-
-# run_kubectl_cmd executes a kubectl command and captures stdout+stderr.
-run_kubectl_cmd() {
-    local tmpout="${TMPDIR_TEST}/stdout"
-    local tmperr="${TMPDIR_TEST}/stderr"
-    set +e
-    kubectl "$@" >"${tmpout}" 2>"${tmperr}"
-    KUBECTL_RC=$?
-    set -e
-    KUBECTL_STDOUT=$(cat "${tmpout}")
-    KUBECTL_STDERR=$(cat "${tmperr}")
-}
-
-# assert_no_audit checks that KUBECTL_STDERR does NOT contain the audit marker.
-assert_no_audit() {
-    local test_name="$1"
-    if echo "${KUBECTL_STDERR}" | grep -qF "${AUDIT_MARKER}"; then
-        fail "${test_name} — unexpected audit warning in stderr"
-        log "    stderr: ${KUBECTL_STDERR}"
-    else
-        pass "${test_name}"
-    fi
-}
-
-# assert_has_audit checks that KUBECTL_STDERR DOES contain the audit marker.
-assert_has_audit() {
-    local test_name="$1"
-    if echo "${KUBECTL_STDERR}" | grep -qF "${AUDIT_MARKER}"; then
-        pass "${test_name}"
-    else
-        fail "${test_name} — expected audit warning not found in stderr"
-        log "    stderr: ${KUBECTL_STDERR}"
-    fi
-}
 
 # assert_success checks that the kubectl command succeeded.
 assert_success() {
@@ -107,75 +58,66 @@ assert_success() {
     return 0
 }
 
-# check_webhook_log searches webhook logs (since START_TIME) for a decision reason,
-# retrying briefly to tolerate async log flushing across replicas.
-check_webhook_log() {
-    local decision="$1"
-    local resource_name="$2"
-    local log_output attempt
-    for attempt in 1 2 3 4 5; do
-        log_output=$(kubectl logs -l app.kubernetes.io/name=flux-drift-webhook \
-            -n "${WEBHOOK_NS}" \
-            -c "${WEBHOOK_CONTAINER}" \
-            --since-time="${START_TIME}" --prefix=false 2>/dev/null || true)
-        if echo "${log_output}" | grep -q "\"decision\":\"${decision}\"" ||
-           echo "${log_output}" | grep -q "\"reason\":\"${decision}\""; then
-            log "    log check: found '${decision}' in webhook logs for '${resource_name}'"
-            return 0
-        fi
-        sleep 1
-    done
-    log "    log check: '${decision}' not found in info logs for '${resource_name}' (may be logged at debug level)"
-    return 0
-}
-
-# write_manifest writes a YAML manifest to a temp file and returns its path.
-write_manifest() {
+# assert_audited requires the request to have gone through (audit mode refuses
+# nothing), to carry the audit warning, and to be recorded under the watched
+# decision. The warning is the same for every would-be denial; the decision is
+# what tells them apart.
+assert_audited() {
     local name="$1"
-    local file="${TMPDIR_TEST}/${name}.yaml"
-    cat > "${file}"
-    echo "${file}"
+    measure_decision
+    if [[ "${KUBECTL_RC}" -ne 0 ]]; then
+        fail "${name} — kubectl exited with ${KUBECTL_RC}"
+        log "    stderr: ${KUBECTL_STDERR}"
+        return
+    fi
+    if [[ "${KUBECTL_STDERR}" != *"${AUDIT_MARKER}"* ]]; then
+        fail "${name} — expected audit warning not found in stderr"
+        log "    stderr: ${KUBECTL_STDERR}"
+        return
+    fi
+    if [[ "${DECISION_DELTA}" -lt 1 ]]; then
+        fail "${name} — flagged, but the webhook recorded no ${WATCHED}"
+        return
+    fi
+    pass "${name}"
 }
 
-# readyz_verbose fetches /readyz?verbose from a pod through a port-forward and
-# sets READYZ_BODY / READYZ_CODE. A port-forward is used rather than an in-cluster
-# curl pod because the e2e cluster is expected to work without internet access,
-# and the webhook image is distroless (no shell to exec into).
+# assert_unflagged requires the request to have reached the webhook and been
+# allowed by the watched decision, without an audit warning. "No warning" on its
+# own is also what a request the webhook never received looks like.
+assert_unflagged() {
+    local name="$1"
+    measure_decision
+    if [[ "${KUBECTL_RC}" -ne 0 ]]; then
+        fail "${name} — kubectl exited with ${KUBECTL_RC}"
+        log "    stderr: ${KUBECTL_STDERR}"
+        return
+    fi
+    if [[ "${KUBECTL_STDERR}" == *"${AUDIT_MARKER}"* ]]; then
+        fail "${name} — unexpected audit warning in stderr"
+        log "    stderr: ${KUBECTL_STDERR}"
+        return
+    fi
+    if [[ "${DECISION_DELTA}" -lt 1 ]]; then
+        fail "${name} — no audit warning, but the webhook recorded no ${WATCHED}"
+        return
+    fi
+    pass "${name}"
+}
+
+# readyz_verbose fetches /readyz?verbose from a pod and sets READYZ_BODY /
+# READYZ_CODE.
 readyz_verbose() {
-    local pod="$1"
-    local pf_log="${TMPDIR_TEST}/port-forward.log"
-    local pf_spec="${READYZ_LOCAL_PORT}:8081"
-    local bound_port="${READYZ_LOCAL_PORT}"
+    local pod="$1" raw=""
     READYZ_BODY=""
     READYZ_CODE="000"
-
-    kubectl port-forward -n "${WEBHOOK_NS}" "pod/${pod}" \
-        "${pf_spec}" >"${pf_log}" 2>&1 &
-    local pf_pid=$!
-
-    # Plain `cmd && break` would abort the script under `set -e` on every
-    # iteration where the grep does not match yet, so keep the tests in `if`.
-    local i
-    for i in $(seq 1 50); do
-        if grep -q "Forwarding from 127.0.0.1:" "${pf_log}" 2>/dev/null; then
-            bound_port=$(sed -nE 's/.*Forwarding from 127\.0\.0\.1:([0-9]+) ->.*/\1/p' "${pf_log}" | head -n1)
-            break
-        fi
-        sleep 0.2
-    done
-
-    local raw=""
-    if [[ -n "${bound_port}" ]]; then
-        set +e
-        raw=$(curl -s -m 5 -w '\n%{http_code}' "http://127.0.0.1:${bound_port}/readyz?verbose")
-        set -e
+    if forward "${pod}" "${HEALTH_PORT}"; then
+        raw=$(curl -s -m 5 -w '\n%{http_code}' "http://127.0.0.1:${FORWARD_PORT}/readyz?verbose" || true)
+        forward_stop "${pod}" "${HEALTH_PORT}"
     fi
-    kill "${pf_pid}" >/dev/null 2>&1 || true
-    wait "${pf_pid}" 2>/dev/null || true
-
     if [[ -n "${raw}" ]]; then
-        READYZ_CODE=$(echo "${raw}" | tail -n1)
-        READYZ_BODY=$(echo "${raw}" | sed '$d')
+        READYZ_CODE=${raw##*$'\n'}
+        READYZ_BODY=${raw%$'\n'*}
     fi
 }
 
@@ -183,7 +125,7 @@ readyz_verbose() {
 # the requested value ("True" or "False"), or nothing.
 first_pod_with_ready() {
     local want="$1"
-    kubectl get pods -n "${WEBHOOK_NS}" -l app.kubernetes.io/name=flux-drift-webhook \
+    kubectl get pods -n "${WEBHOOK_NS}" -l "${WEBHOOK_SELECTOR}" \
         -o jsonpath='{range .items[*]}{.metadata.name}{" "}{range .status.conditions[?(@.type=="Ready")]}{.status}{end}{"\n"}{end}' \
         2>/dev/null | awk -v w="${want}" '$2==w {print $1; exit}'
 }
@@ -194,12 +136,6 @@ restore_namespace_verbs() {
         -p "[{\"op\":\"replace\",\"path\":\"/rules/$(cat "${NS_RULE_INDEX}")/verbs\",\"value\":$(cat "${NS_VERBS_BACKUP}")}]"
 }
 
-# webhook_pod_names prints the current webhook pod names, one per line.
-webhook_pod_names() {
-    kubectl get pods -n "${WEBHOOK_NS}" -l app.kubernetes.io/name=flux-drift-webhook \
-        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null
-}
-
 # pod_ready prints True/False/"" for a pod's Ready condition.
 pod_ready() {
     kubectl get pod -n "${WEBHOOK_NS}" "$1" \
@@ -207,20 +143,28 @@ pod_ready() {
 }
 
 cleanup() {
-    kubectl delete namespace "${TEST_NS}" --wait=false >/dev/null 2>&1 || true
+    kubectl delete namespace "${TEST_NS}" "${TEARDOWN_NS}" "${CS_NS}" \
+        --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    kubectl delete configmap test-excluded-ns -n kube-system --ignore-not-found >/dev/null 2>&1 || true
     # T12 temporarily revokes the webhook's namespace list/watch. Restore it here
     # too, so a failure part-way through never leaves the cluster with crippled
     # RBAC and pods that can never become Ready.
     if [[ -s "${NS_VERBS_BACKUP}" && -s "${NS_RULE_INDEX}" ]]; then
         restore_namespace_verbs >/dev/null 2>&1 || true
     fi
-    rm -rf "${TMPDIR_TEST}"
+    cleanup_common
 }
-trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 # Setup
 # ---------------------------------------------------------------------------
+# Until the context is pinned the trap must not touch the cluster: a refusal
+# to run against it would otherwise end with cleanup() deleting things on it.
+trap cleanup_common EXIT
+require_tools kubectl curl
+pin_kube_context
+trap cleanup EXIT
+
 log "=========================================="
 log "flux-drift-webhook integration tests"
 log "=========================================="
@@ -252,60 +196,59 @@ for attempt in $(seq 1 10); do
 done
 log "Waiting for namespace to be ready..."
 kubectl wait --for=jsonpath='{.status.phase}'=Active "namespace/${TEST_NS}" --timeout=30s >/dev/null 2>&1 || true
-sleep 1
+
+# A webhook that is not answering yet flags nothing — which is what the first
+# tests below expect of requests that must not reach it.
+if ! wait_until_flagging "${TEST_NS}"; then
+    log "ERROR: the webhook flags nothing in ${TEST_NS} — is it deployed with --audit-only=true?"
+    log "    last attempt: rc=${KUBECTL_RC} stderr=${KUBECTL_STDERR}"
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
-# T1: Non-Flux resource CREATE — allowed_not_managed
+# T1-T3: objects without Flux labels never reach the webhook
+#
+# Each webhook entry carries an objectSelector on a Flux ownership label, so the
+# API server does not forward these requests at all. Had it done so, the handler
+# would have recorded allowed_not_managed — that counter must not move.
 # ---------------------------------------------------------------------------
 log ""
-log "--- T1: Non-Flux resource CREATE (allowed_not_managed) ---"
-MANIFEST=$(write_manifest t1 <<'YAML'
+log "--- T1: CREATE without Flux labels (not intercepted) ---"
+MANIFEST=$(manifest t1 <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-no-flux
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
 data:
   key: value
 YAML
 )
-run_kubectl_file "${MANIFEST}"
-if assert_success "T1-create"; then
-    assert_no_audit "T1: CREATE non-Flux ConfigMap — no audit warning"
-    check_webhook_log "allowed_not_managed" "test-no-flux"
-fi
+watch_decision CREATE allowed_not_managed
+run_kubectl apply -f "${MANIFEST}"
+assert_not_intercepted "T1: CREATE non-Flux ConfigMap — not sent to the webhook"
 
-# ---------------------------------------------------------------------------
-# T2: Non-Flux resource UPDATE — allowed_not_managed
-# ---------------------------------------------------------------------------
 log ""
-log "--- T2: Non-Flux resource UPDATE (allowed_not_managed) ---"
-MANIFEST=$(write_manifest t2 <<'YAML'
+log "--- T2: UPDATE without Flux labels (not intercepted) ---"
+MANIFEST=$(manifest t2 <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-no-flux
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
 data:
   key: updated-value
 YAML
 )
-run_kubectl_file "${MANIFEST}"
-if assert_success "T2-update"; then
-    assert_no_audit "T2: UPDATE non-Flux ConfigMap — no audit warning"
-    check_webhook_log "allowed_not_managed" "test-no-flux"
-fi
+watch_decision UPDATE allowed_not_managed
+run_kubectl apply -f "${MANIFEST}"
+assert_not_intercepted "T2: UPDATE non-Flux ConfigMap — not sent to the webhook"
 
-# ---------------------------------------------------------------------------
-# T3: Non-Flux resource DELETE — allowed_not_managed
-# ---------------------------------------------------------------------------
 log ""
-log "--- T3: Non-Flux resource DELETE (allowed_not_managed) ---"
-run_kubectl_cmd delete configmap test-no-flux -n "${TEST_NS}"
-if assert_success "T3-delete"; then
-    assert_no_audit "T3: DELETE non-Flux ConfigMap — no audit warning"
-    check_webhook_log "allowed_not_managed" "test-no-flux"
-fi
+log "--- T3: DELETE without Flux labels (not intercepted) ---"
+watch_decision DELETE allowed_not_managed
+run_kubectl delete configmap test-no-flux -n "${TEST_NS}"
+assert_not_intercepted "T3: DELETE non-Flux ConfigMap — not sent to the webhook"
 
 # ---------------------------------------------------------------------------
 # T4: CREATE with Flux labels — denied (audit warning). The "my-app" owner
@@ -314,12 +257,12 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- T4: CREATE with Flux labels (denied_create_inventory_unavailable) ---"
-MANIFEST=$(write_manifest t4 <<'YAML'
+MANIFEST=$(manifest t4 <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-flux-labelled
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
   labels:
     kustomize.toolkit.fluxcd.io/name: my-app
     kustomize.toolkit.fluxcd.io/namespace: flux-system
@@ -327,11 +270,9 @@ data:
   key: value
 YAML
 )
-run_kubectl_file "${MANIFEST}"
-if assert_success "T4-create-succeeds-in-audit-mode"; then
-    assert_has_audit "T4: CREATE with Flux labels — audit warning present"
-    check_webhook_log "denied_create_inventory_unavailable" "test-flux-labelled"
-fi
+watch_decision CREATE denied_create_inventory_unavailable
+run_kubectl apply -f "${MANIFEST}"
+assert_audited "T4: CREATE with Flux labels — audit warning present"
 
 # ---------------------------------------------------------------------------
 # T5: UPDATE Flux-labelled resource — depends on SSA managedFields
@@ -340,12 +281,12 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- T5: UPDATE Flux-labelled resource (allowed_no_flux_managed_fields) ---"
-MANIFEST=$(write_manifest t5 <<'YAML'
+MANIFEST=$(manifest t5 <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-flux-labelled
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
   labels:
     kustomize.toolkit.fluxcd.io/name: my-app
     kustomize.toolkit.fluxcd.io/namespace: flux-system
@@ -353,13 +294,11 @@ data:
   key: modified-value
 YAML
 )
-run_kubectl_file "${MANIFEST}"
-if assert_success "T5-update"; then
-    # No Flux controller has applied this resource via SSA, so no Flux-managed
-    # fields exist in managedFields. The webhook should allow.
-    assert_no_audit "T5: UPDATE Flux-labelled (no SSA fields) — no audit warning"
-    check_webhook_log "allowed_no_flux_managed_fields" "test-flux-labelled"
-fi
+# No Flux controller has applied this resource via SSA, so no Flux-managed
+# fields exist in managedFields. The webhook should allow.
+watch_decision UPDATE allowed_no_flux_managed_fields
+run_kubectl apply -f "${MANIFEST}"
+assert_unflagged "T5: UPDATE Flux-labelled (no SSA fields) — no audit warning"
 
 # ---------------------------------------------------------------------------
 # T6: DELETE genuinely Flux-applied resource — denied_delete_flux_managed
@@ -370,12 +309,12 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- T6: DELETE Flux-applied resource (denied_delete_flux_managed) ---"
-MANIFEST=$(write_manifest t6 <<'YAML'
+MANIFEST=$(manifest t6 <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-flux-ssa
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
   labels:
     kustomize.toolkit.fluxcd.io/name: my-app
     kustomize.toolkit.fluxcd.io/namespace: flux-system
@@ -383,13 +322,11 @@ data:
   key: value
 YAML
 )
-run_kubectl_cmd apply --server-side --force-conflicts --field-manager=kustomize-controller -f "${MANIFEST}"
+run_kubectl apply --server-side --force-conflicts --field-manager=kustomize-controller -f "${MANIFEST}"
 assert_success "T6-setup-flux-ssa-apply" || true
-run_kubectl_cmd delete configmap test-flux-ssa -n "${TEST_NS}"
-if assert_success "T6-delete-succeeds-in-audit-mode"; then
-    assert_has_audit "T6: DELETE Flux-applied ConfigMap — audit warning present"
-    check_webhook_log "denied_delete_flux_managed" "test-flux-ssa"
-fi
+watch_decision DELETE denied_delete_flux_managed
+run_kubectl delete configmap test-flux-ssa -n "${TEST_NS}"
+assert_audited "T6: DELETE Flux-applied ConfigMap — audit warning present"
 
 # ---------------------------------------------------------------------------
 # T6b: DELETE inherited-label resource — allowed_no_flux_managed_fields
@@ -399,11 +336,9 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- T6b: DELETE inherited-label resource (allowed_no_flux_managed_fields) ---"
-run_kubectl_cmd delete configmap test-flux-labelled -n "${TEST_NS}"
-if assert_success "T6b-delete"; then
-    assert_no_audit "T6b: DELETE label-only resource — no audit warning (not Flux-applied)"
-    check_webhook_log "allowed_no_flux_managed_fields" "test-flux-labelled"
-fi
+watch_decision DELETE allowed_no_flux_managed_fields
+run_kubectl delete configmap test-flux-labelled -n "${TEST_NS}"
+assert_unflagged "T6b: DELETE label-only resource — no audit warning (not Flux-applied)"
 
 # ---------------------------------------------------------------------------
 # T6h: DELETE helm-applied resource — denied_delete_flux_managed
@@ -413,12 +348,12 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- T6h: DELETE helm-applied resource (denied_delete_flux_managed) ---"
-MANIFEST=$(write_manifest t6h <<'YAML'
+MANIFEST=$(manifest t6h <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-helm-ssa
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
   labels:
     helm.toolkit.fluxcd.io/name: my-release
     helm.toolkit.fluxcd.io/namespace: flux-system
@@ -426,28 +361,28 @@ data:
   key: value
 YAML
 )
-run_kubectl_cmd apply --server-side --force-conflicts --field-manager=helm-controller -f "${MANIFEST}"
+run_kubectl apply --server-side --force-conflicts --field-manager=helm-controller -f "${MANIFEST}"
 assert_success "T6h-setup-helm-ssa-apply" || true
-run_kubectl_cmd delete configmap test-helm-ssa -n "${TEST_NS}"
-if assert_success "T6h-delete-succeeds-in-audit-mode"; then
-    assert_has_audit "T6h: DELETE helm-applied ConfigMap — audit warning present"
-    check_webhook_log "denied_delete_flux_managed" "test-helm-ssa"
-fi
+watch_decision DELETE denied_delete_flux_managed
+run_kubectl delete configmap test-helm-ssa -n "${TEST_NS}"
+assert_audited "T6h: DELETE helm-applied ConfigMap — audit warning present"
 
 # ---------------------------------------------------------------------------
 # T7: Bypass annotation on existing object — allowed_bypass_annotation
-# First create the resource with both Flux labels AND bypass annotation,
-# then update it. The webhook checks the OLD object for the bypass annotation.
+# The fixture is applied the way T6's is, with a Flux field manager, and
+# carries the bypass annotation from the start. The edit then changes a field
+# that manager owns: without the annotation it is a would-be denial, so only
+# the bypass can let it through unflagged. (A fixture with no Flux field
+# manager is allowed whatever its annotations say.)
 # ---------------------------------------------------------------------------
 log ""
 log "--- T7: Bypass annotation on existing object (allowed_bypass_annotation) ---"
-# Step 1: Create the resource with bypass annotation (will trigger audit for CREATE)
-MANIFEST=$(write_manifest t7-create <<'YAML'
+MANIFEST=$(manifest t7 <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-bypass
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
   labels:
     kustomize.toolkit.fluxcd.io/name: my-app
     kustomize.toolkit.fluxcd.io/namespace: flux-system
@@ -457,43 +392,25 @@ data:
   key: original
 YAML
 )
-run_kubectl_file "${MANIFEST}"
-assert_success "T7-create-with-bypass" || true
-sleep 1
+run_kubectl apply --server-side --force-conflicts --field-manager=kustomize-controller -f "${MANIFEST}"
+assert_success "T7-setup-flux-ssa-apply-with-bypass" || true
 
-# Step 2: Update the resource — old object now has bypass annotation
-MANIFEST=$(write_manifest t7-update <<'YAML'
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: test-bypass
-  namespace: drift-webhook-test
-  labels:
-    kustomize.toolkit.fluxcd.io/name: my-app
-    kustomize.toolkit.fluxcd.io/namespace: flux-system
-  annotations:
-    fluxcd.io/drift-prevention-bypass: disabled
-data:
-  key: modified
-YAML
-)
-run_kubectl_file "${MANIFEST}"
-if assert_success "T7-update-with-bypass"; then
-    assert_no_audit "T7: UPDATE with bypass annotation — no audit warning"
-    check_webhook_log "allowed_bypass_annotation" "test-bypass"
-fi
+watch_decision UPDATE allowed_bypass_annotation
+run_kubectl patch configmap test-bypass -n "${TEST_NS}" --type=merge -p '{"data":{"key":"modified"}}'
+assert_unflagged "T7: UPDATE with bypass annotation — no audit warning"
 
-# Cleanup T7 resource (will trigger audit for DELETE but that is expected)
+# Cleanup T7 resource (the bypass annotation covers the DELETE too)
 kubectl delete configmap test-bypass -n "${TEST_NS}" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
 # T8: Excluded namespace (kube-system) — not processed by webhook
 # The VWC namespaceSelector excludes kube-system, so the webhook never
-# receives the request. No audit warning expected.
+# receives the request. The handler keeps its own copy of the exclusion list
+# and would record allowed_namespace_filter — that counter must not move.
 # ---------------------------------------------------------------------------
 log ""
 log "--- T8: Excluded namespace — kube-system (not intercepted) ---"
-MANIFEST=$(write_manifest t8 <<'YAML'
+MANIFEST=$(manifest t8 <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -506,10 +423,9 @@ data:
   key: value
 YAML
 )
-run_kubectl_file "${MANIFEST}"
-if assert_success "T8-create-in-kube-system"; then
-    assert_no_audit "T8: CREATE in kube-system — no audit warning (VWC excluded)"
-fi
+watch_decision CREATE allowed_namespace_filter
+run_kubectl apply -f "${MANIFEST}"
+assert_not_intercepted "T8: CREATE in kube-system — not sent to the webhook (VWC excluded)"
 # Cleanup
 kubectl delete configmap test-excluded-ns -n kube-system >/dev/null 2>&1 || true
 
@@ -521,12 +437,12 @@ kubectl delete configmap test-excluded-ns -n kube-system >/dev/null 2>&1 || true
 log ""
 log "--- T9: UPDATE non-Flux fields, no SSA managedFields (allowed_no_flux_managed_fields) ---"
 # Create first (will trigger CREATE audit)
-MANIFEST=$(write_manifest t9-create <<'YAML'
+MANIFEST=$(manifest t9-create <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-no-ssa-fields
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
   labels:
     kustomize.toolkit.fluxcd.io/name: another-app
     kustomize.toolkit.fluxcd.io/namespace: flux-system
@@ -534,17 +450,16 @@ data:
   config: initial
 YAML
 )
-run_kubectl_file "${MANIFEST}"
+run_kubectl apply -f "${MANIFEST}"
 assert_success "T9-create" || true
-sleep 1
 
 # Update only the data field
-MANIFEST=$(write_manifest t9-update <<'YAML'
+MANIFEST=$(manifest t9-update <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: test-no-ssa-fields
-  namespace: drift-webhook-test
+  namespace: ${TEST_NS}
   labels:
     kustomize.toolkit.fluxcd.io/name: another-app
     kustomize.toolkit.fluxcd.io/namespace: flux-system
@@ -552,11 +467,9 @@ data:
   config: updated
 YAML
 )
-run_kubectl_file "${MANIFEST}"
-if assert_success "T9-update"; then
-    assert_no_audit "T9: UPDATE with no SSA managedFields — no audit warning"
-    check_webhook_log "allowed_no_flux_managed_fields" "test-no-ssa-fields"
-fi
+watch_decision UPDATE allowed_no_flux_managed_fields
+run_kubectl apply -f "${MANIFEST}"
+assert_unflagged "T9: UPDATE with no SSA managedFields — no audit warning"
 
 # Cleanup T9
 kubectl delete configmap test-no-ssa-fields -n "${TEST_NS}" >/dev/null 2>&1 || true
@@ -572,11 +485,10 @@ kubectl delete configmap test-no-ssa-fields -n "${TEST_NS}" >/dev/null 2>&1 || t
 # ---------------------------------------------------------------------------
 log ""
 log "--- T10: namespace teardown cascade delete (allowed_namespace_terminating) ---"
-TEARDOWN_NS="drift-webhook-test-teardown"
 kubectl delete namespace "${TEARDOWN_NS}" --wait=true >/dev/null 2>&1 || true
-run_kubectl_cmd create namespace "${TEARDOWN_NS}"
+run_kubectl create namespace "${TEARDOWN_NS}"
 assert_success "T10-create-namespace" || true
-MANIFEST=$(write_manifest t10 <<YAML
+MANIFEST=$(manifest t10 <<YAML
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -589,28 +501,28 @@ data:
   key: value
 YAML
 )
-run_kubectl_cmd apply --server-side --force-conflicts --field-manager=kustomize-controller -f "${MANIFEST}"
+run_kubectl apply --server-side --force-conflicts --field-manager=kustomize-controller -f "${MANIFEST}"
 assert_success "T10-setup-flux-ssa-apply" || true
 
 # kubectl delete ns waits for finalization, so the cascade has completed on return.
-run_kubectl_cmd delete namespace "${TEARDOWN_NS}" --timeout=90s
+watch_decision DELETE allowed_namespace_terminating
+run_kubectl delete namespace "${TEARDOWN_NS}" --timeout=90s
 if assert_success "T10-namespace-delete"; then
     sleep 3  # let webhook logs flush
     # Fetch logs from ALL replicas — the cascade DELETE may hit any pod.
     TEARDOWN_LOGS=$(kubectl logs -n "${WEBHOOK_NS}" \
-        -l app.kubernetes.io/name=flux-drift-webhook \
+        -l "${WEBHOOK_SELECTOR}" \
         -c "${WEBHOOK_CONTAINER}" --tail=-1 \
         --since-time="${START_TIME}" 2>/dev/null || true)
     # Only DELETEs matter here. The fixture's own CREATE is legitimately flagged
-    # (denied_create_inventory_unavailable: the e2e cluster has no Flux, so the
-    # owning Kustomization cannot be read — the same behaviour T4 asserts), and
-    # matching it would fail this test for the wrong reason.
-    TEARDOWN_DELETES=$(echo "${TEARDOWN_LOGS}" \
-        | grep "\"namespace\":\"${TEARDOWN_NS}\"" \
+    # (denied_create_inventory_unavailable: the owning Kustomization does not
+    # exist — the same behaviour T4 asserts), and matching it would fail this
+    # test for the wrong reason.
+    TEARDOWN_DELETES=$(grep "\"namespace\":\"${TEARDOWN_NS}\"" <<<"${TEARDOWN_LOGS}" \
         | grep "\"operation\":\"DELETE\"" || true)
-    if echo "${TEARDOWN_DELETES}" | grep -q "would deny"; then
+    if [[ "${TEARDOWN_DELETES}" == *"would deny"* ]]; then
         fail "T10: cascade DELETE flagged as drift during namespace teardown"
-        log "    logs: $(echo "${TEARDOWN_DELETES}" | head -3)"
+        log "    logs: $(head -3 <<<"${TEARDOWN_DELETES}")"
     else
         pass "T10: namespace teardown — no would-deny for cascade deletes"
     fi
@@ -619,33 +531,13 @@ if assert_success "T10-namespace-delete"; then
     # log grep above cannot provide it: allowed decisions log at V(1), which
     # the default log level suppresses, so in a healthy run the collection is
     # legitimately EMPTY — absence of "would deny" alone proves nothing. The
-    # requests_total metric is the reliable evidence; the cascade DELETE may
-    # hit any replica, so sum the counter across all pods.
-    if ! command -v curl >/dev/null 2>&1; then
-        log "  SKIP: curl not available — cannot read metrics for the T10 positive proof"
+    # decision counter is the reliable evidence, measured across the teardown
+    # so an earlier run against the same pods cannot stand in for this one.
+    measure_decision
+    if [[ "${DECISION_DELTA}" -gt 0 ]]; then
+        pass "T10: cascade DELETEs counted as allowed_namespace_terminating (${DECISION_DELTA} across pods)"
     else
-        TERMINATING_COUNT=0
-        for pod in $(webhook_pod_names); do
-            kubectl port-forward -n "${WEBHOOK_NS}" "pod/${pod}" 18080:8080 >/dev/null 2>&1 &
-            PF_PID=$!
-            sleep 2
-            POD_METRICS=$(curl -s --max-time 5 http://127.0.0.1:18080/metrics || true)
-            kill "${PF_PID}" 2>/dev/null || true
-            wait "${PF_PID}" 2>/dev/null || true
-            # `|| true`: pipefail + set -e would abort the whole suite on a
-            # pod whose counter has no matching series (grep exits 1).
-            POD_COUNT=$(echo "${POD_METRICS}" \
-                | grep '^flux_drift_webhook_requests_total' \
-                | grep 'decision="allowed_namespace_terminating"' \
-                | grep 'operation="DELETE"' \
-                | awk '{s+=$NF} END {printf "%d", s}' || true)
-            TERMINATING_COUNT=$((TERMINATING_COUNT + ${POD_COUNT:-0}))
-        done
-        if [[ "${TERMINATING_COUNT}" -gt 0 ]]; then
-            pass "T10: cascade DELETEs counted as allowed_namespace_terminating (${TERMINATING_COUNT} across pods)"
-        else
-            fail "T10: no DELETE was counted as allowed_namespace_terminating on any pod — the cascade was never observed"
-        fi
+        fail "T10: no DELETE was counted as allowed_namespace_terminating on any pod — the cascade was never observed"
     fi
 fi
 
@@ -658,9 +550,8 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- T11: DELETE Flux-applied Namespace (denied_delete_flux_managed) ---"
-CS_NS="drift-webhook-test-clusterscope"
 kubectl delete namespace "${CS_NS}" --wait=true >/dev/null 2>&1 || true
-MANIFEST=$(write_manifest t11 <<YAML
+MANIFEST=$(manifest t11 <<YAML
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -670,13 +561,11 @@ metadata:
     kustomize.toolkit.fluxcd.io/namespace: flux-system
 YAML
 )
-run_kubectl_cmd apply --server-side --force-conflicts --field-manager=kustomize-controller -f "${MANIFEST}"
+run_kubectl apply --server-side --force-conflicts --field-manager=kustomize-controller -f "${MANIFEST}"
 assert_success "T11-setup-flux-ssa-namespace" || true
-run_kubectl_cmd delete namespace "${CS_NS}" --timeout=90s
-if assert_success "T11-delete-succeeds-in-audit-mode"; then
-    assert_has_audit "T11: DELETE Flux-applied Namespace — audit warning present"
-    check_webhook_log "denied_delete_flux_managed" "${CS_NS}"
-fi
+watch_decision DELETE denied_delete_flux_managed
+run_kubectl delete namespace "${CS_NS}" --timeout=90s
+assert_audited "T11: DELETE Flux-applied Namespace — audit warning present"
 
 # ---------------------------------------------------------------------------
 # T12: readiness is gated on the informer cache sync
@@ -698,118 +587,112 @@ fi
 log ""
 log "--- T12: readiness gated on cache sync ---"
 
-if ! command -v curl >/dev/null 2>&1; then
-    log "  SKIP: curl not available on this host, cannot read /readyz?verbose"
+READY_POD=$(first_pod_with_ready "True") || true
+if [[ -z "${READY_POD}" ]]; then
+    fail "T12-precondition — no Ready webhook pod to probe"
 else
-    READY_POD=$(first_pod_with_ready "True") || true
-    if [[ -z "${READY_POD}" ]]; then
-        fail "T12-precondition — no Ready webhook pod to probe"
+    # T12a: in steady state both checks are registered and green.
+    readyz_verbose "${READY_POD}"
+    if [[ "${READYZ_CODE}" == "200" && "${READYZ_BODY}" == *"[+]cache-sync ok"* ]]; then
+        pass "T12a: /readyz reports cache-sync ok in steady state"
     else
-        # T12a: in steady state both checks are registered and green.
-        readyz_verbose "${READY_POD}"
-        if [[ "${READYZ_CODE}" == "200" ]] && echo "${READYZ_BODY}" | grep -qF "[+]cache-sync ok"; then
-            pass "T12a: /readyz reports cache-sync ok in steady state"
-        else
-            fail "T12a: cache-sync not reported ok (HTTP ${READYZ_CODE})"
-            log "    body: ${READYZ_BODY}"
-        fi
+        fail "T12a: cache-sync not reported ok (HTTP ${READYZ_CODE})"
+        log "    body: ${READYZ_BODY}"
+    fi
 
-        # T12b: with the namespace informer unable to list, a replacement pod must
-        # not become Ready. One pod is deleted rather than doing a rollout
-        # restart, so the replica count stays constant and the assertion never
-        # depends on the node having room for a surge pod. That is not
-        # hypothetical: when pods requested 2 CPU the surge pod stayed Pending,
-        # so the rollout stalled for lack of capacity rather than lack of
-        # readiness — and a Pending pod has no Ready condition for T12c to probe.
-        NS_RULE_LINE=$(kubectl get clusterrole "${WEBHOOK_CLUSTERROLE}" \
-            -o jsonpath='{range .rules[*]}{.resources}{"\n"}{end}' 2>/dev/null \
-            | grep -n 'namespaces' | head -1 | cut -d: -f1) || true
+    # T12b: with the namespace informer unable to list, a replacement pod must
+    # not become Ready. One pod is deleted rather than doing a rollout
+    # restart, so the replica count stays constant and the assertion never
+    # depends on the node having room for a surge pod. That is not
+    # hypothetical: when pods requested 2 CPU the surge pod stayed Pending,
+    # so the rollout stalled for lack of capacity rather than lack of
+    # readiness — and a Pending pod has no Ready condition for T12c to probe.
+    NS_RULE_LINE=$(kubectl get clusterrole "${WEBHOOK_CLUSTERROLE}" \
+        -o jsonpath='{range .rules[*]}{.resources}{"\n"}{end}' 2>/dev/null \
+        | grep -n 'namespaces' | head -1 | cut -d: -f1) || true
 
-        if [[ -z "${NS_RULE_LINE}" ]]; then
-            fail "T12b-setup — could not locate the namespaces rule in ClusterRole/${WEBHOOK_CLUSTERROLE}"
-        else
-            NS_RULE_IDX=$((NS_RULE_LINE - 1))
-            echo "${NS_RULE_IDX}" > "${NS_RULE_INDEX}"
-            kubectl get clusterrole "${WEBHOOK_CLUSTERROLE}" \
-                -o jsonpath="{.rules[${NS_RULE_IDX}].verbs}" > "${NS_VERBS_BACKUP}" 2>/dev/null
+    if [[ -z "${NS_RULE_LINE}" ]]; then
+        fail "T12b-setup — could not locate the namespaces rule in ClusterRole/${WEBHOOK_CLUSTERROLE}"
+    else
+        NS_RULE_IDX=$((NS_RULE_LINE - 1))
+        echo "${NS_RULE_IDX}" > "${NS_RULE_INDEX}"
+        kubectl get clusterrole "${WEBHOOK_CLUSTERROLE}" \
+            -o jsonpath="{.rules[${NS_RULE_IDX}].verbs}" > "${NS_VERBS_BACKUP}" 2>/dev/null
 
-            BEFORE_PODS=$(webhook_pod_names)
-            run_kubectl_cmd patch clusterrole "${WEBHOOK_CLUSTERROLE}" --type=json \
-                -p "[{\"op\":\"replace\",\"path\":\"/rules/${NS_RULE_IDX}/verbs\",\"value\":[\"get\"]}]"
+        BEFORE_PODS=$(webhook_pod_names)
+        run_kubectl patch clusterrole "${WEBHOOK_CLUSTERROLE}" --type=json \
+            -p "[{\"op\":\"replace\",\"path\":\"/rules/${NS_RULE_IDX}/verbs\",\"value\":[\"get\"]}]"
 
-            if assert_success "T12b-revoke-namespace-list-watch"; then
-                VICTIM=$(echo "${BEFORE_PODS}" | head -1)
-                run_kubectl_cmd delete pod -n "${WEBHOOK_NS}" "${VICTIM}" --wait=true
-                assert_success "T12b-delete-one-pod" || true
+        if assert_success "T12b-revoke-namespace-list-watch"; then
+            VICTIM=$(head -1 <<<"${BEFORE_PODS}")
+            run_kubectl delete pod -n "${WEBHOOK_NS}" "${VICTIM}" --wait=true
+            assert_success "T12b-delete-one-pod" || true
 
-                # The replacement is whichever pod was not in the pre-delete set.
-                NEW_POD=""
-                for _ in $(seq 1 30); do
-                    NEW_POD=$(webhook_pod_names | grep -vxF "${BEFORE_PODS}" | head -1) || true
-                    if [[ -n "${NEW_POD}" ]]; then
-                        break
-                    fi
-                    sleep 2
-                done
-
-                if [[ -z "${NEW_POD}" ]]; then
-                    fail "T12b — no replacement pod appeared after deleting ${VICTIM}"
-                else
-                    log "    replacement pod: ${NEW_POD}"
-                    # It must come up (container running) but never report Ready.
-                    WENT_READY="no"
-                    for _ in $(seq 1 "${READY_GATE_SECONDS}"); do
-                        if [[ "$(pod_ready "${NEW_POD}")" == "True" ]]; then
-                            WENT_READY="yes"
-                            break
-                        fi
-                        sleep 1
-                    done
-
-                    if [[ "${WENT_READY}" == "yes" ]]; then
-                        fail "T12b: pod became Ready with an unsyncable cache — readiness is not gated on cache sync"
-                    else
-                        pass "T12b: pod stays not-Ready while the namespace informer cannot sync"
-                    fi
-
-                    # T12c: pinpoint the cause — the TLS listener is up
-                    # (webhook-server ok) while cache-sync is red. That pairing is
-                    # the whole point; a bare "not Ready" could have any cause.
-                    readyz_verbose "${NEW_POD}"
-                    if echo "${READYZ_BODY}" | grep -qF "[-]cache-sync failed" &&
-                        echo "${READYZ_BODY}" | grep -qF "[+]webhook-server ok"; then
-                        pass "T12c: /readyz shows webhook-server ok but cache-sync failed"
-                    else
-                        fail "T12c: expected webhook-server ok + cache-sync failed (HTTP ${READYZ_CODE})"
-                        log "    body: ${READYZ_BODY}"
-                    fi
-                fi
-            fi
-
-            # T12d: restoring the RBAC lets the blocked pod finish its sync.
-            set +e
-            KUBECTL_STDERR=$(restore_namespace_verbs 2>&1 >/dev/null)
-            KUBECTL_RC=$?
-            set -e
-            assert_success "T12d-restore-clusterrole" || true
-            : > "${NS_VERBS_BACKUP}"  # cleanup() no longer needs to restore
-
-            RECOVERED="no"
-            for _ in $(seq 1 120); do
-                if [[ "$(pod_ready "${NEW_POD}")" == "True" ]]; then
-                    RECOVERED="yes"
+            # The replacement is whichever pod was not in the pre-delete set.
+            NEW_POD=""
+            for _ in $(seq 1 30); do
+                NEW_POD=$(webhook_pod_names | grep -vxF "${BEFORE_PODS}" | head -1) || true
+                if [[ -n "${NEW_POD}" ]]; then
                     break
                 fi
-                sleep 1
+                sleep 2
             done
-            if [[ "${RECOVERED}" == "yes" ]]; then
-                pass "T12d: pod becomes Ready once namespace list/watch is restored"
+
+            if [[ -z "${NEW_POD}" ]]; then
+                fail "T12b — no replacement pod appeared after deleting ${VICTIM}"
             else
-                fail "T12d: pod ${NEW_POD} did not become Ready after restoring the ClusterRole"
-                kubectl get pods -n "${WEBHOOK_NS}" -l app.kubernetes.io/name=flux-drift-webhook 2>&1 | while read -r line; do
-                    log "    ${line}"
+                log "    replacement pod: ${NEW_POD}"
+                # It must come up (container running) but never report Ready.
+                WENT_READY="no"
+                for _ in $(seq 1 "${READY_GATE_SECONDS}"); do
+                    if [[ "$(pod_ready "${NEW_POD}")" == "True" ]]; then
+                        WENT_READY="yes"
+                        break
+                    fi
+                    sleep 1
                 done
+
+                if [[ "${WENT_READY}" == "yes" ]]; then
+                    fail "T12b: pod became Ready with an unsyncable cache — readiness is not gated on cache sync"
+                else
+                    pass "T12b: pod stays not-Ready while the namespace informer cannot sync"
+                fi
+
+                # T12c: pinpoint the cause — the TLS listener is up
+                # (webhook-server ok) while cache-sync is red. That pairing is
+                # the whole point; a bare "not Ready" could have any cause.
+                readyz_verbose "${NEW_POD}"
+                if [[ "${READYZ_BODY}" == *"[-]cache-sync failed"* &&
+                    "${READYZ_BODY}" == *"[+]webhook-server ok"* ]]; then
+                    pass "T12c: /readyz shows webhook-server ok but cache-sync failed"
+                else
+                    fail "T12c: expected webhook-server ok + cache-sync failed (HTTP ${READYZ_CODE})"
+                    log "    body: ${READYZ_BODY}"
+                fi
             fi
+        fi
+
+        # T12d: restoring the RBAC lets the blocked pod finish its sync.
+        KUBECTL_RC=0
+        KUBECTL_STDERR=$(restore_namespace_verbs 2>&1 >/dev/null) || KUBECTL_RC=$?
+        assert_success "T12d-restore-clusterrole" || true
+        : > "${NS_VERBS_BACKUP}"  # cleanup() no longer needs to restore
+
+        RECOVERED="no"
+        for _ in $(seq 1 120); do
+            if [[ "$(pod_ready "${NEW_POD}")" == "True" ]]; then
+                RECOVERED="yes"
+                break
+            fi
+            sleep 1
+        done
+        if [[ "${RECOVERED}" == "yes" ]]; then
+            pass "T12d: pod becomes Ready once namespace list/watch is restored"
+        else
+            fail "T12d: pod ${NEW_POD} did not become Ready after restoring the ClusterRole"
+            kubectl get pods -n "${WEBHOOK_NS}" -l "${WEBHOOK_SELECTOR}" 2>&1 | while read -r line; do
+                log "    ${line}"
+            done
         fi
     fi
 fi
@@ -824,20 +707,24 @@ fi
 # (unit tests use an RBAC-free fake client, envtest runs as admin; a missing
 # verb passed both and would only ever fail in production).
 #
-# The recreated object must carry failurePolicy Ignore: it has no caBundle
-# (the cert-manager annotation lives only in the deployed manifest), so
-# anything else would fail closed cluster-wide. Runs last in the audit suite:
-# the recreated VWC serves no TLS until the enforce phase reapplies the
-# manifest, which run-e2e.sh does before the enforce tests probe it.
+# The recreated object must carry failurePolicy Ignore: it starts without a
+# caBundle, so anything else would fail closed cluster-wide until cert-manager
+# has injected one. That injection is T13b: the controller re-applies the
+# cert-manager.io/inject-ca-from annotation (--cert-manager-inject-ca-from,
+# set by the overlays), and the proof that it worked is the webhook flagging a
+# request again — the API server cannot call it without a valid caBundle.
+#
+# Runs last in the audit suite: for a few seconds the webhook sees nothing.
 # ---------------------------------------------------------------------------
 log ""
 log "--- T13: out-of-band VWC delete is auto-repaired ---"
-VWC_NAME="${VWC_NAME:-flux-drift-webhook.fluxcd.io}"
-run_kubectl_cmd delete validatingwebhookconfiguration "${VWC_NAME}" --wait=true
+run_kubectl delete validatingwebhookconfiguration "${VWC_NAME}" --wait=true
 if assert_success "T13-delete-vwc"; then
     RECREATED="no"
     for _ in $(seq 1 30); do
-        if kubectl get validatingwebhookconfiguration "${VWC_NAME}"             -o jsonpath='{.webhooks[0].rules[0].apiGroups}' 2>/dev/null | grep -q '\*'; then
+        T13_GROUPS=$(kubectl get validatingwebhookconfiguration "${VWC_NAME}" \
+            -o jsonpath='{.webhooks[0].rules[0].apiGroups}' 2>/dev/null || true)
+        if [[ "${T13_GROUPS}" == *"*"* ]]; then
             RECREATED="yes"
             break
         fi
@@ -846,12 +733,22 @@ if assert_success "T13-delete-vwc"; then
     if [[ "${RECREATED}" == "no" ]]; then
         fail "T13: VWC was not recreated with rules within 60s of an out-of-band delete"
     else
-        T13_FP=$(kubectl get validatingwebhookconfiguration "${VWC_NAME}"             -o jsonpath='{.webhooks[*].failurePolicy}')
-        T13_NSSEL=$(kubectl get validatingwebhookconfiguration "${VWC_NAME}"             -o jsonpath='{.webhooks[0].namespaceSelector.matchExpressions[0].values}')
-        if [[ "${T13_FP}" == "Ignore Ignore" ]] && echo "${T13_NSSEL}" | grep -q 'kube-system'; then
+        T13_FP=$(kubectl get validatingwebhookconfiguration "${VWC_NAME}" \
+            -o jsonpath='{.webhooks[*].failurePolicy}')
+        T13_NSSEL=$(kubectl get validatingwebhookconfiguration "${VWC_NAME}" \
+            -o jsonpath='{.webhooks[0].namespaceSelector.matchExpressions[0].values}')
+        if [[ "${T13_FP}" == "Ignore Ignore" && "${T13_NSSEL}" == *"kube-system"* ]]; then
             pass "T13: deleted VWC is recreated with fail-open safety defaults"
         else
             fail "T13: recreated VWC lacks the safety defaults (failurePolicy='${T13_FP}', nsSelector='${T13_NSSEL}')"
+        fi
+
+        if wait_until_flagging "${TEST_NS}"; then
+            pass "T13b: the recreated VWC gets its caBundle back and the webhook answers again"
+        else
+            fail "T13b: the webhook flagged nothing within 60s of the VWC being recreated"
+            log "    caBundle lengths: $(kubectl get validatingwebhookconfiguration "${VWC_NAME}" \
+                -o jsonpath='{range .webhooks[*]}{.clientConfig.caBundle}{"\n"}{end}' | awk '{printf "%d ", length($0)}')"
         fi
     fi
 fi
@@ -870,4 +767,3 @@ if [[ "${FAIL}" -gt 0 ]]; then
 fi
 
 log "ALL TESTS PASSED"
-exit 0

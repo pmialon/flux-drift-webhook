@@ -46,12 +46,16 @@ func newTestMetrics() *metrics.Metrics {
 	return metrics.NewMetricsWithRegistry(prometheus.NewRegistry())
 }
 
+// newTestHandler mirrors what main wires for the default flags.
 func newTestHandler() *DriftPreventionHandler {
 	return &DriftPreventionHandler{
-		Log:           logr.Discard(),
-		FluxNamespace: "flux-system",
-		AuditOnly:     false,
-		Metrics:       newTestMetrics(),
+		Log:                   logr.Discard(),
+		FluxNamespace:         "flux-system",
+		AuditOnly:             false,
+		Metrics:               newTestMetrics(),
+		NamespaceFetchTimeout: DefaultNamespaceFetchTimeout,
+		ReconcilerFallbackSAs: config.FluxReconcilerServiceAccounts(),
+		ExcludedNamespaces:    config.BuildExcludedNamespaces("flux-system", "", nil),
 	}
 }
 
@@ -425,7 +429,7 @@ func TestHandle_ParseErrorOldObjectDenied(t *testing.T) {
 		t.Errorf("Handle decision = %q, want %q", got, ReasonDeniedMetadataError)
 	}
 	// Directly through parseAndDiff, the defence-in-depth guard yields ReasonDeniedParseError.
-	if _, denied := handler.parseAndDiff(req, logr.Discard()); denied == nil || denied.reason != ReasonDeniedParseError {
+	if _, denied := parseAndDiff(req, logr.Discard()); denied == nil || denied.reason != ReasonDeniedParseError {
 		t.Errorf("parseAndDiff(bad old) = %v, want %q", denied, ReasonDeniedParseError)
 	}
 }
@@ -453,7 +457,7 @@ func TestHandle_ParseErrorNewObjectDenied(t *testing.T) {
 	if got := recordedDecision(t, handler, req); got != ReasonDeniedMetadataError {
 		t.Errorf("Handle decision = %q, want %q", got, ReasonDeniedMetadataError)
 	}
-	if _, denied := handler.parseAndDiff(req, logr.Discard()); denied == nil || denied.reason != ReasonDeniedParseError {
+	if _, denied := parseAndDiff(req, logr.Discard()); denied == nil || denied.reason != ReasonDeniedParseError {
 		t.Errorf("parseAndDiff(bad new) = %v, want %q", denied, ReasonDeniedParseError)
 	}
 }
@@ -787,7 +791,7 @@ func TestHandle_SubresourceAllowed(t *testing.T) {
 	handler := newTestHandler()
 	obj := createTestObject(fluxKustomizeLabels, nil)
 	req := createAdmissionRequest(admissionv1.Update, obj, "default", "test-pod")
-	req.SubResource = "status"
+	req.SubResource = "scale"
 	req.UserInfo = authenticationv1.UserInfo{Username: "admin@example.com"}
 
 	resp := handler.Handle(context.Background(), req)
@@ -921,17 +925,12 @@ func TestShouldProcessNamespace(t *testing.T) {
 				WithObjects(ns).
 				Build()
 
-			handler := &DriftPreventionHandler{
-				Log:                 logr.Discard(),
-				NamespaceLabel:      tt.configLabel,
-				NamespaceLabelValue: tt.configValue,
-				Client:              fakeClient,
-			}
+			handler := newTestHandler()
+			handler.NamespaceLabel = tt.configLabel
+			handler.NamespaceLabelValue = tt.configValue
+			handler.Client = fakeClient
 
-			shouldProcess, err := handler.shouldProcessNamespace(context.Background(), tt.namespace, logr.Discard())
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
+			shouldProcess := handler.shouldProcessNamespace(context.Background(), tt.namespace, logr.Discard())
 
 			if shouldProcess != tt.expectedProcess {
 				t.Errorf("expected shouldProcess=%v, got %v", tt.expectedProcess, shouldProcess)
@@ -964,7 +963,8 @@ func TestIsOwningFluxReconciler(t *testing.T) {
 	ownerNoSA.SetName("redis-app")
 
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(owner, ownerNoSA).Build()
-	handler := &DriftPreventionHandler{Log: logr.Discard(), FluxNamespace: "flux-system", Client: client}
+	handler := newTestHandler()
+	handler.Client = client
 
 	kafka := FluxManagementInfo{IsManaged: true, ManagedBy: "kustomization", ControllerName: "kafka-plain", ControllerNS: "kafka"}
 	redis := FluxManagementInfo{IsManaged: true, ManagedBy: "kustomization", ControllerName: "redis-app", ControllerNS: "redis"}
@@ -1078,7 +1078,8 @@ func TestNamespaceIsTerminating(t *testing.T) {
 	}}
 	active := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "live"}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(terminating, active).Build()
-	handler := &DriftPreventionHandler{Log: logr.Discard(), Client: c}
+	handler := newTestHandler()
+	handler.Client = c
 
 	tests := []struct {
 		name      string
@@ -1522,10 +1523,7 @@ func TestShouldProcessNamespace_ClusterScoped(t *testing.T) {
 	handler := newTestHandler()
 	handler.NamespaceLabel = "drift-prevention"
 
-	shouldProcess, err := handler.shouldProcessNamespace(context.Background(), "", logr.Discard())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	shouldProcess := handler.shouldProcessNamespace(context.Background(), "", logr.Discard())
 	if !shouldProcess {
 		t.Error("expected cluster-scoped requests to always be in scope")
 	}
@@ -2144,6 +2142,18 @@ func TestHandle_UpdateLabelSwapDeniedEvenWithIgnore(t *testing.T) {
 		}
 	})
 
+	// The ignore set is a field-path set, which cannot hold the empty path: a
+	// root "" pointer is accepted but waives nothing, so neither guard needs a
+	// special case for it.
+	t.Run("root ignore waives no value conflict", func(t *testing.T) {
+		handler := newHandlerWithOwnerIgnore(t, ignoreEntry(nil, ""))
+		oldRaw := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:1.0", 1)
+		newRaw := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:2.0", 1)
+		if got := recordedDecision(t, handler, deploymentUpdateRequest(oldRaw, newRaw)); got != ReasonDeniedUpdateFluxManaged {
+			t.Errorf("decision = %q, want %q", got, ReasonDeniedUpdateFluxManaged)
+		}
+	})
+
 	t.Run("root ignore cannot waive wiping managedFields on untouched fields", func(t *testing.T) {
 		handler := newHandlerWithOwnerIgnore(t, ignoreEntry(nil, ""))
 		oldRaw := deploymentJSON(fluxKustomizeLabels, realisticDeploymentManagedFields(), "nginx:1.0", 1)
@@ -2338,7 +2348,7 @@ func TestHandle_FluxAdoptionAndCrossControllerHandOff(t *testing.T) {
 
 func TestHandle_DynamicExcludedNamespaces(t *testing.T) {
 	handler := newTestHandler()
-	handler.ExcludedNamespaces = config.BuildExcludedNamespaces("custom-flux", []string{"ci-preview"})
+	handler.ExcludedNamespaces = config.BuildExcludedNamespaces("custom-flux", "", []string{"ci-preview"})
 
 	for _, ns := range []string{"custom-flux", "ci-preview"} {
 		t.Run("excludes "+ns, func(t *testing.T) {

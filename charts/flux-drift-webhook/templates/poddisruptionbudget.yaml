@@ -7,11 +7,19 @@
 {{- if and (not $hasMin) (not $hasMax) -}}
 {{- fail "podDisruptionBudget.enabled=true requires either minAvailable or maxUnavailable" -}}
 {{- end -}}
+{{- /* A budget that leaves no pod evictable blocks every node drain. Checked at
+the effective minimum replica count, the way the disruption controller counts:
+a percentage is rounded up, for minAvailable as for maxUnavailable. */ -}}
 {{- $minReplicas := int (ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled) -}}
-{{- if and $hasMin (not (kindIs "string" .Values.podDisruptionBudget.minAvailable)) -}}
-{{- if ge (int .Values.podDisruptionBudget.minAvailable) $minReplicas -}}
-{{- fail (printf "podDisruptionBudget.minAvailable (%d) must be strictly less than effective minimum replicas (%d) to avoid deadlocking node drains" (int .Values.podDisruptionBudget.minAvailable) $minReplicas) -}}
+{{- $key := ternary "minAvailable" "maxUnavailable" $hasMin -}}
+{{- $value := get .Values.podDisruptionBudget $key -}}
+{{- $pods := int $value -}}
+{{- if hasSuffix "%" (toString $value) -}}
+{{- $pods = div (add (mul (trimSuffix "%" $value | int) $minReplicas) 99) 100 -}}
 {{- end -}}
+{{- $evictable := ternary (sub $minReplicas $pods) $pods $hasMin -}}
+{{- if lt (int $evictable) 1 -}}
+{{- fail (printf "podDisruptionBudget.%s=%v leaves no pod evictable (effective minimum replicas: %d), which would block node drains forever" $key $value $minReplicas) -}}
 {{- end -}}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -27,6 +35,12 @@ spec:
   {{- if $hasMax }}
   maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
   {{- end }}
+  # A pod that is Running but not Ready protects nothing, yet the default
+  # policy (IfHealthyBudget) only lets it be evicted while the budget is met.
+  # When every replica is unready — the readiness gates hold a pod back until
+  # its caches sync and its TLS listener serves — the budget is never met, no
+  # eviction is allowed, and node drains block on pods that serve no request.
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       {{- include "flux-drift-webhook.selectorLabels" . | nindent 6 }}

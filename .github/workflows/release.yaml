@@ -1,5 +1,20 @@
 name: release
 
+# A version becomes public in one step, at the very end. Until the `publish`
+# job runs, the image and the chart exist only as untagged digests and the
+# GitHub release only as a draft: nothing can be pulled by name, so a run that
+# fails anywhere leaves no half-released X.Y.Z behind. The work is done by the
+# scripts under hack/release/, which release-dry-run.yaml rehearses on pull
+# requests against a throw-away registry.
+#
+#   test, preflight -> build -> sign, provenance -> verify -> draft -> publish
+#                                                                 -> verify-published
+#
+# Recovery: "Re-run failed jobs" is always safe — it reuses the digests the
+# `build` job produced. "Re-run all jobs" builds and signs new ones: harmless
+# while nothing is tagged, refused by `preflight` once the version is (its
+# error says how to finish a half-done publication by hand). A public version
+# is never rebuilt and its tags never move: release a new patch version.
 on:
   push:
     tags:
@@ -7,6 +22,17 @@ on:
 
 permissions:
   contents: read
+
+# One run per tag at a time. A second run for the same tag waits instead of
+# racing the first one to the registry, and a run is never cancelled half-way.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Explicit bash: GitHub then adds `-o pipefail`, which the default shell lacks.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   # A release must never sign and publish untested code: ci.yaml only triggers
@@ -26,61 +52,62 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          # No cache in this workflow. The cache is written by the unprivileged
+          # CI jobs on main and a tag run may restore it: the gate would replay
+          # test results it never produced.
+          cache: false
       - name: Verify structure and vet
         run: make verify-structure vet
       - name: Unit tests (race)
         run: make test-race
       - name: govulncheck (known CVEs in the dependency graph, symbol-level)
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        run: make vulncheck
       - name: Lint Helm chart
         run: helm lint charts/flux-drift-webhook -n flux-system
       - name: Integration tests (envtest)
         run: make test-integration
 
-  release:
-    needs: [test]
+  # Everything that can be known before a byte is built. Finding it out later
+  # would cost signatures in the public transparency log for a version that
+  # cannot be released.
+  preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write   # create the GitHub release
-      packages: write   # push to ghcr.io
-      id-token: write   # cosign keyless signing (OIDC)
-    outputs:
-      image-digest: ${{ steps.build.outputs.digest }}
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Assert the tag is a version and the chart and overlays carry it
+        run: hack/release/preflight.sh "${GITHUB_REF_NAME}"
+      - name: Install crane and GoReleaser
+        run: hack/release/install-tools.sh crane goreleaser
+      - name: Validate the GoReleaser configuration
+        run: goreleaser check
+      - name: Refuse a version that is already published
+        run: hack/release/promote.sh unpublished "${GITHUB_REF_NAME}"
+
+  # Builds the image and packages the chart, and pushes both BY DIGEST: no tag
+  # is created here. This job can write to the registry but cannot sign.
+  build:
+    needs: [test, preflight]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write   # push to ghcr.io
+    outputs:
+      image: ${{ steps.names.outputs.image }}
+      chart: ${{ steps.names.outputs.chart }}
+      image-digest: ${{ steps.image.outputs.digest }}
+      chart-digest: ${{ steps.chart.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: Assert the chart and overlays track the tag
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          chart_version=$(awk '/^version:/ {print $2}' charts/flux-drift-webhook/Chart.yaml)
-          if [ "${chart_version}" != "${version}" ]; then
-            echo "Chart.yaml version=${chart_version} does not match tag ${GITHUB_REF_NAME}: bump version/appVersion before tagging" >&2
-            exit 1
-          fi
-          chart_app_version=$(awk '/^appVersion:/ {gsub(/"/, "", $2); print $2}' charts/flux-drift-webhook/Chart.yaml)
-          if [ "${chart_app_version}" != "${version}" ]; then
-            echo "Chart.yaml appVersion=${chart_app_version} does not match tag ${GITHUB_REF_NAME}: bump version/appVersion before tagging" >&2
-            exit 1
-          fi
-          for overlay in deploy/overlays/dev deploy/overlays/prod; do
-            pinned=$(awk '/newTag:/ {gsub(/"/, "", $2); print $2}' "${overlay}/kustomization.yaml")
-            if [ -n "${pinned}" ] && [ "${pinned}" != "${version}" ]; then
-              echo "${overlay} pins image tag ${pinned}, expected ${version}" >&2
-              exit 1
-            fi
-          done
-      - name: Setup QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+          persist-credentials: false
+      # No QEMU: the Dockerfile cross-compiles and never executes a binary of
+      # the target platform, and asserts the architecture of what it built.
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Login to GHCR
@@ -89,90 +116,223 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      - name: Resolve the registry paths
+        id: names
+        run: |
+          source hack/release/lib.sh
+          echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
+          echo "chart=${CHART}" >> "${GITHUB_OUTPUT}"
+      - name: Build the image and push it by digest
+        id: image
+        run: |
+          digest="$(hack/release/build-image.sh "${GITHUB_REF_NAME}")"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+      - name: Smoke-test the pushed image
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: hack/release/smoke-test.sh "${GITHUB_REF_NAME}" "${IMAGE_DIGEST}"
+      - name: Install crane
+        run: hack/release/install-tools.sh crane
+      - name: Package the chart and push it by digest
+        id: chart
+        run: |
+          digest="$(hack/release/push-chart.sh "${GITHUB_REF_NAME}")"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+  # The only job that holds the signing identity together with registry write
+  # access. It checks nothing out and runs no code from the repository: the two
+  # digests come from `build`, cosign from its pinned installer.
+  sign:
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write   # cosign keyless signing (OIDC)
+      packages: write   # the signature is stored next to the artefact
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          images: ghcr.io/${{ github.repository_owner }}/flux-drift-webhook
-          # latest=auto tags :latest on stable SemVer tags only (never prereleases).
-          flavor: |
-            latest=auto
-          tags: |
-            type=semver,pattern={{version}}
-      - name: Build and push image
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          sbom: true
-          provenance: true
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            COMMIT=${{ github.sha }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Sign image (keyless)
-        run: |
-          cosign sign --yes \
-            "ghcr.io/${{ github.repository_owner }}/flux-drift-webhook@${{ steps.build.outputs.digest }}"
-      - name: Render release manifest
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          mkdir -p output
-          # The image tag has no "v": docker/metadata-action pushes
-          # {{version}}, which strips it. Using GITHUB_REF_NAME here pinned the
-          # released manifest to a tag that does not exist.
-          image_tag="${GITHUB_REF_NAME#v}"
-          ( cd deploy/base && \
-            kustomize edit set image "ghcr.io/pmialon/flux-drift-webhook=ghcr.io/${{ github.repository_owner }}/flux-drift-webhook:${image_tag}" )
-          kustomize build deploy/base > output/flux-drift-webhook.deployment.yaml
-          # `kustomize edit` rewrites the file in place. GoReleaser aborts on a dirty
-          # worktree, so restore it once the manifest is rendered.
-          git checkout -- deploy/base/kustomization.yaml
-          git status --porcelain
-      - name: Install Syft
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-      - name: Run GoReleaser
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          version: v2.20.3
-          args: release --clean
+      - name: Sign the image and the chart (keyless)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish and sign Helm chart (OCI)
-        if: startsWith(github.ref, 'refs/tags/v')
+          IMAGE: ${{ needs.build.outputs.image }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.image-digest }}
+          CHART: ${{ needs.build.outputs.chart }}
+          CHART_DIGEST: ${{ needs.build.outputs.chart-digest }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          helm package --version "${version}" --app-version "${version}" charts/flux-drift-webhook
-          helm registry login ghcr.io -u "${{ github.actor }}" -p "${{ secrets.GITHUB_TOKEN }}"
-          push_output=$(helm push "flux-drift-webhook-${version}.tgz" \
-            "oci://ghcr.io/${{ github.repository_owner }}/charts" 2>&1)
-          echo "${push_output}"
-          digest=$(echo "${push_output}" | awk '/Digest:/ {print $2}')
-          test -n "${digest}" || { echo "could not extract the chart digest from helm push output" >&2; exit 1; }
-          cosign sign --yes "ghcr.io/${{ github.repository_owner }}/charts/flux-drift-webhook@${digest}"
+          cosign sign --yes "${IMAGE}@${IMAGE_DIGEST}"
+          cosign sign --yes "${CHART}@${CHART_DIGEST}"
 
   provenance:
-    needs: [release]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
     permissions:
-      actions: read
-      id-token: write
-      packages: write
+      actions: read     # read the workflow run the provenance describes
+      id-token: write   # sign the provenance (keyless)
+      packages: write   # attach the provenance to the image
     # slsa-github-generator MUST be referenced by SemVer tag (not commit SHA):
     # its detect-env step rejects commit-SHA refs by design so slsa-verifier can
     # match the builder's tag-based OIDC identity.
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0 # zizmor: ignore[unpinned-uses]
     with:
-      image: ghcr.io/${{ github.repository_owner }}/flux-drift-webhook
-      digest: ${{ needs.release.outputs.image-digest }}
+      image: ${{ needs.build.outputs.image }}
+      digest: ${{ needs.build.outputs.image-digest }}
       registry-username: ${{ github.actor }}
     secrets:
       registry-password: ${{ secrets.GITHUB_TOKEN }}
+
+  # The gate. It runs the verification SECURITY.md gives to users, on the two
+  # digests and without credentials, so it sees what the public will see: if
+  # the signatures or the provenance cannot be verified now, nobody could
+  # verify them later either, and nothing gets a name.
+  verify:
+    needs: [build, sign, provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IMAGE_DIGEST: ${{ needs.build.outputs.image-digest }}
+      CHART_DIGEST: ${{ needs.build.outputs.chart-digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Install crane and slsa-verifier
+        run: hack/release/install-tools.sh crane slsa-verifier
+      - name: Verify the signatures and the provenance of the digests
+        run: hack/release/verify-release.sh "${GITHUB_REF_NAME}" image provenance chart
+      - name: Assert the version tags are free, or already point at these digests
+        run: hack/release/promote.sh check "${GITHUB_REF_NAME}"
+
+  # Assembles the GitHub release as a DRAFT: install manifest pinned to the
+  # verified digest, source archive, SBOM, signed checksums. Only maintainers
+  # see a draft, so its assets can be checked — and the job re-run — before
+  # anything is announced.
+  draft:
+    needs: [build, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write   # create the draft release
+      id-token: write   # cosign keyless signature of the checksums
+    env:
+      IMAGE_DIGEST: ${{ needs.build.outputs.image-digest }}
+      CHART_DIGEST: ${{ needs.build.outputs.chart-digest }}
+    steps:
+      # GoReleaser updates the release it finds for the tag. A published one
+      # must not be touched; 404 is the only answer that means there is none.
+      # The token reaches curl on stdin (-H @-), not on its command line.
+      - name: Refuse to modify a release that is already published
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H @- \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" \
+            <<<"Authorization: Bearer ${GH_TOKEN}")"
+          case "${status}" in
+            404) ;;
+            200)
+              echo "::error::${GITHUB_REF_NAME} is already released. A published release is never modified: release a new patch version."
+              exit 1
+              ;;
+            *)
+              echo "::error::could not tell whether ${GITHUB_REF_NAME} is already released (HTTP ${status})"
+              exit 1
+              ;;
+          esac
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # GoReleaser builds nothing here but still runs `go list -m`.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Install GoReleaser
+        run: hack/release/install-tools.sh goreleaser
+      - name: Render the install manifest and the release notes footer
+        run: |
+          hack/release/render-manifest.sh "${GITHUB_REF_NAME}" "${IMAGE_DIGEST}"
+          hack/release/release-notes.sh "${GITHUB_REF_NAME}"
+      - name: Create the draft release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: goreleaser release --clean --release-footer output/release-footer.md
+      - name: Verify the assets of the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          assets="$(mktemp -d)"
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir "${assets}"
+          ASSETS_DIR="${assets}" hack/release/verify-release.sh "${GITHUB_REF_NAME}" assets
+
+  # The only job that makes anything public, with nothing left to build or
+  # sign: it adds tags to digests that are already in the registry, then flips
+  # the draft. Both steps are idempotent, so "Re-run failed jobs" finishes a
+  # publication that stopped half-way. No signing identity.
+  publish:
+    needs: [build, draft]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # publish the draft release
+      packages: write   # tag the digests
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install crane
+        run: hack/release/install-tools.sh crane
+      - name: Tag the verified image and chart (X.Y.Z, and latest for the highest stable version)
+        env:
+          IMAGE_DIGEST: ${{ needs.build.outputs.image-digest }}
+          CHART_DIGEST: ${{ needs.build.outputs.chart-digest }}
+        run: hack/release/promote.sh apply "${GITHUB_REF_NAME}"
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false
+
+  # What a user does after reading SECURITY.md, on what is now public: resolve
+  # the version tags, download the release assets, verify everything. A failure
+  # here means the release is out but cannot be verified as documented.
+  verify-published:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Install crane and slsa-verifier
+        run: hack/release/install-tools.sh crane slsa-verifier
+      - name: Verify the published release
+        env:
+          IMAGE_DIGEST: ${{ needs.build.outputs.image-digest }}
+          CHART_DIGEST: ${{ needs.build.outputs.chart-digest }}
+        run: hack/release/verify-release.sh "${GITHUB_REF_NAME}"
