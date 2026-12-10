@@ -7,6 +7,21 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-10
+
+No change to the webhook, the chart templates or the manifests besides the
+version.
+
+### Changed
+
+- Dependabot no longer runs its `helm` updater: it only covered the chart's
+  `helm test` image and failed on it (it queries `docker.io` for a fully
+  qualified image, which its proxy refuses). The image is bumped by hand
+  (`DEVELOPMENT.md`, "Pins Dependabot does not bump").
+- `SECURITY.md`, `DEVELOPMENT.md` and `AGENTS.md` no longer announce a first
+  run of the release pipeline: 0.5.0 went through it, and every workflow has
+  run on GitHub-hosted runners at least once.
+
 ## [0.5.0] - 2026-12-10
 
 ### Breaking / upgrade notes
@@ -757,7 +772,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/pmialon/flux-drift-webhook/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.2...v0.4.3
