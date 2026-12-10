@@ -7,6 +7,8 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
 ### Breaking / upgrade notes
 
 - A non-Flux `UPDATE` that names a new owner in `.metadata.ownerReferences` of a
@@ -755,7 +757,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.1...v0.4.2
