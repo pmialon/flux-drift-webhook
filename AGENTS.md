@@ -661,7 +661,7 @@ The third-party manifests are **committed** under `e2e/`, so the suite needs no 
 
 Seven GitHub Actions workflows live in `.github/workflows/` (all checkout steps use `persist-credentials: false`, every job declares explicit `timeout-minutes`, and every action is pinned by commit SHA except the SLSA generator, which must be referenced by tag).
 
-**None of the jobs added or rebuilt in this cycle has run on a GitHub-hosted runner yet**: the linters, scripts and the release rehearsal were exercised locally (the rehearsal against a local registry), while CodeQL, Scorecard, dependency review, the Trivy and zizmor actions, and the signing, provenance, draft and publish jobs of `release.yaml` will run for the first time on GitHub. The new jobs gate merges only once they are added to branch protection.
+**What has run on GitHub-hosted runners, and what has not.** The `ci.yaml` jobs, CodeQL and the release rehearsal ran on the pull request that introduced them. Dependency review needs the repository's dependency graph, which was disabled then: the job fails with `Forbidden` until it is enabled. Scorecard and `scan.yaml` run on `main` and on a schedule only, and the signing, provenance, verification, draft and publish jobs of `release.yaml` run for the first time on the next `v*` tag. The new jobs gate merges only once they are added to branch protection.
 
 **`ci.yaml`** (with PR concurrency cancellation) runs on every pull request and push to `main`; it sets `defaults.run.shell: bash`, i.e. `-eo pipefail` for every `run:` step (GitHub's default shell has no `pipefail`, so `kustomize build | kubeconform` used to pass when the build failed):
 

@@ -328,9 +328,9 @@ read the **Breaking / upgrade notes** before widening a version range).
   now covers the `integration` build tag; kubeconform, kustomize and
   shellcheck are installed from sha256-pinned archives; the `build` job no
   longer sets up QEMU.
-- New workflows: CodeQL (Go), OpenSSF Scorecard, dependency review. Like the
-  jobs above and the release pipeline, they have not run on GitHub-hosted
-  runners yet.
+- New workflows: CodeQL (Go), OpenSSF Scorecard, dependency review (needs the
+  repository's dependency graph enabled). Scorecard and the release pipeline
+  past its rehearsal have not run on GitHub-hosted runners yet.
 - `make verify` also runs `lint-workflows`, `lint-shell`, `lint-docker`,
   `verify-deps` and `coverage-check` (zizmor, shellcheck and hadolint are
   skipped with a message when not installed); `make ci` also runs
