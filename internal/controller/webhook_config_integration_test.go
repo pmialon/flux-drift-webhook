@@ -251,16 +251,19 @@ func TestIntegration_Reconcile_MatchConditionsAccepted(t *testing.T) {
 		g.Expect(entry.Rules).To(HaveLen(1), "entry %s", entry.Name)
 		g.Expect(entry.Rules[0].APIGroups).To(Equal([]string{"*"}), "entry %s", entry.Name)
 		g.Expect(entry.Rules[0].APIVersions).To(Equal([]string{"*"}), "entry %s", entry.Name)
-		g.Expect(entry.Rules[0].Resources).To(Equal([]string{"*"}), "entry %s", entry.Name)
+		g.Expect(entry.Rules[0].Resources).To(Equal([]string{"*", "*/status", "*/finalize"}), "entry %s", entry.Name)
 		g.Expect(entry.Rules[0].Scope).NotTo(BeNil(), "entry %s", entry.Name)
 		g.Expect(*entry.Rules[0].Scope).To(Equal(admissionregistrationv1.AllScopes), "entry %s", entry.Name)
 
 		// The exclusions survived the round-trip. If the apiserver had pruned
 		// them, the wildcard rule would cover the webhook's own configuration.
-		g.Expect(entry.MatchConditions).To(HaveLen(len(excluded)), "entry %s", entry.Name)
+		g.Expect(entry.MatchConditions).To(HaveLen(len(excluded)+1), "entry %s", entry.Name)
 		for i, group := range excluded {
 			g.Expect(entry.MatchConditions[i].Expression).To(ContainSubstring(group), "entry %s", entry.Name)
 		}
+		// So did the sub-resource filter: without it every status write on a
+		// Flux-labelled object would be sent to the webhook.
+		g.Expect(entry.MatchConditions[len(excluded)].Expression).To(Equal(subresourceMetadataExpression), "entry %s", entry.Name)
 	}
 }
 
@@ -285,7 +288,7 @@ func TestIntegration_Reconcile_MatchConditionsIdempotent(t *testing.T) {
 	g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: itWebhookName}, &got)).To(Succeed())
 	for _, entry := range got.Webhooks {
 		g.Expect(entry.Rules).To(HaveLen(1), "entry %s", entry.Name)
-		g.Expect(entry.MatchConditions).To(HaveLen(len(config.ExcludedGroups())), "entry %s", entry.Name)
+		g.Expect(entry.MatchConditions).To(HaveLen(len(matchConditions())), "entry %s", entry.Name)
 	}
 }
 

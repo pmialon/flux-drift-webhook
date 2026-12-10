@@ -4,6 +4,12 @@ metadata:
   name: flux-drift-webhook
 spec:
   minAvailable: 1
+  # A pod that is Running but not Ready protects nothing, yet the default
+  # policy (IfHealthyBudget) only lets it be evicted while the budget is met.
+  # When every replica is unready — the readiness gates hold a pod back until
+  # its caches sync and its TLS listener serves — the budget is never met, no
+  # eviction is allowed, and node drains block on pods that serve no request.
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app.kubernetes.io/name: flux-drift-webhook

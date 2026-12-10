@@ -1,0 +1,6 @@
+# DL3067 ("do not copy an entire filesystem from another stage"): the build
+# stage installs the xx cross-compilation helpers exactly that way, as their
+# documentation prescribes (`COPY --from=xx / /`); the xx image holds nothing
+# else.
+ignored:
+  - DL3067

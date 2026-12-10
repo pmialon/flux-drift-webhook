@@ -13,13 +13,12 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  KUBECONFORM_VERSION: v0.8.0
-  # sha256 of kubeconform-linux-amd64.tar.gz at that version — downloaded
-  # executables in the pipeline are checksum-pinned.
-  KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
-  KUSTOMIZE_VERSION: v5.8.3
-  KUSTOMIZE_SHA256: cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61
+# Without an explicit shell, a `run:` step is `bash -e {0}`: no pipefail, so
+# `kustomize build | kubeconform` succeeds when the build fails. Naming bash
+# selects `bash --noprofile --norc -eo pipefail {0}`.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   lint:
@@ -40,6 +39,61 @@ jobs:
         with:
           version: v2.15.0
 
+  # The workflows are code too, and release.yaml only ever runs on a tag: no
+  # other job executes it before the release it publishes.
+  workflow-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      # actionlint runs shellcheck on every `run:` script when it finds one.
+      - name: Install shellcheck (pinned, checksum-verified)
+        run: ./hack/ci-install-tools.sh "${RUNNER_TEMP}/bin" shellcheck
+      - name: actionlint
+        run: make lint-actionlint
+      # advanced-security: false makes the step fail on findings instead of
+      # uploading them to code scanning. The action installs the zizmor version
+      # pinned in its own tree; `make lint-zizmor` is the local equivalent.
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+
+  shell-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install shellcheck (pinned, checksum-verified)
+        run: ./hack/ci-install-tools.sh "${RUNNER_TEMP}/bin" shellcheck
+      - name: shellcheck
+        run: make lint-shell
+
+  # Reads .hadolint.yaml. `make lint-docker` is the local equivalent.
+  docker-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: hadolint
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -53,18 +107,21 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Verify structure and vet
-        run: make verify-structure vet
+      - name: Verify structure, dependency graph and vet
+        run: make verify-structure verify-deps vet
       - name: Unit tests (race + coverage)
         run: make test-race
-      - name: govulncheck (known CVEs in the dependency graph, symbol-level)
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+      # Before the gate, so the profile is there to download when the gate fails.
       - name: Upload coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
           path: coverage.out
           if-no-files-found: ignore
+      - name: Coverage gate
+        run: make coverage-check
+      - name: govulncheck (known CVEs in the dependency graph, symbol-level)
+        run: make vulncheck
 
   verify-codegen:
     runs-on: ubuntu-latest
@@ -121,7 +178,9 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Integration tests (envtest ${{ matrix.envtest-k8s-version }})
-        run: make test-integration ENVTEST_K8S_VERSION=${{ matrix.envtest-k8s-version }}
+        env:
+          ENVTEST_K8S_VERSION: ${{ matrix.envtest-k8s-version }}
+        run: make test-integration
 
   manifests:
     runs-on: ubuntu-latest
@@ -131,18 +190,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install kubeconform (checksum-verified)
-        run: |
-          curl -sSLf -o kubeconform.tar.gz \
-            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
-          echo "${KUBECONFORM_SHA256}  kubeconform.tar.gz" | sha256sum -c -
-          tar -xzf kubeconform.tar.gz kubeconform
-          sudo install -m 0755 kubeconform /usr/local/bin/kubeconform
+      - name: Install kubeconform and kustomize (pinned, checksum-verified)
+        run: ./hack/ci-install-tools.sh "${RUNNER_TEMP}/bin" kubeconform kustomize
       - name: Validate Kustomize overlays
         run: |
           for dir in deploy/base deploy/overlays/dev deploy/overlays/prod; do
             echo "== $dir =="
             kustomize build "$dir" | kubeconform -strict -ignore-missing-schemas -summary
+          done
+      # What `make deploy-dev IMG=...` / `make deploy-prod IMG=...` apply: the
+      # script fails unless the rendered Deployment runs the requested image.
+      - name: Render overlays with an image override
+        run: |
+          for overlay in dev prod; do
+            ./hack/ci-render-overlay.sh "$overlay" registry.example/flux-drift-webhook:ci > /dev/null
           done
 
   helm:
@@ -153,13 +214,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install kubeconform (checksum-verified)
-        run: |
-          curl -sSLf -o kubeconform.tar.gz \
-            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
-          echo "${KUBECONFORM_SHA256}  kubeconform.tar.gz" | sha256sum -c -
-          tar -xzf kubeconform.tar.gz kubeconform
-          sudo install -m 0755 kubeconform /usr/local/bin/kubeconform
+      - name: Install kubeconform (pinned, checksum-verified)
+        run: ./hack/ci-install-tools.sh "${RUNNER_TEMP}/bin" kubeconform
       - name: Lint and test chart (positive & negative cases)
         run: ./hack/test-helm-chart.sh
 
@@ -187,19 +243,18 @@ jobs:
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           install_only: true
-      - name: Install kustomize (checksum-verified) if missing
-        run: |
-          if ! command -v kustomize >/dev/null 2>&1; then
-            curl -sSLf -o kustomize.tar.gz \
-              "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
-            echo "${KUSTOMIZE_SHA256}  kustomize.tar.gz" | sha256sum -c -
-            tar -xzf kustomize.tar.gz kustomize
-            sudo install -m 0755 kustomize /usr/local/bin/kustomize
-            rm -f kustomize.tar.gz kustomize
-          fi
-          kustomize version
-      - name: E2E tests (kind, audit + enforce)
+      - name: Install kustomize (pinned, checksum-verified)
+        run: ./hack/ci-install-tools.sh "${RUNNER_TEMP}/bin" kustomize
+      - name: E2E tests (kind, audit + enforce + Helm)
         run: make test-e2e
+      - name: Upload e2e diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-artifacts
+          path: output/e2e-artifacts
+          if-no-files-found: ignore
+          retention-days: 7
 
   build:
     runs-on: ubuntu-latest
@@ -209,8 +264,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      # No QEMU: both stages that run commands are pinned to $BUILDPLATFORM and
+      # xx-go cross-compiles, so no foreign-architecture binary is ever executed.
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build multi-arch image (no push)
@@ -225,3 +280,26 @@ jobs:
             COMMIT=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # A multi-platform result cannot be loaded into the Docker image store, so
+      # the amd64 image is exported on its own; every layer comes from the cache
+      # of the build above. Nothing is pushed.
+      - name: Load the amd64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: flux-drift-webhook:ci
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+      - name: Scan the image (HIGH/CRITICAL, fixed only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: flux-drift-webhook:ci
+          format: table
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true

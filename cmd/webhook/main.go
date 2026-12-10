@@ -25,8 +25,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -38,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -109,10 +112,6 @@ func formatVersion() string {
 	return fmt.Sprintf("flux-drift-webhook %s (%s)", version, commit)
 }
 
-func parseOptions() (webhookOptions, error) {
-	return parseOptionsFrom(flag.CommandLine, os.Args[1:])
-}
-
 func parseOptionsFrom(fs *flag.FlagSet, args []string) (webhookOptions, error) {
 	var opts webhookOptions
 
@@ -161,8 +160,8 @@ func parseOptionsFrom(fs *flag.FlagSet, args []string) (webhookOptions, error) {
 		"Timeout for namespace label lookups")
 	fs.StringVar(&opts.systemControllerSAs, "system-controller-sas", getEnv("SYSTEM_CONTROLLER_SAS", ""),
 		"Extra control-plane identities (CSV of namespace:name SA shorthands or full system: usernames) "+
-			"allowed to create Flux-labelled derived resources and delete Flux-applied resources; "+
-			"merged with built-in defaults")
+			"allowed to create Flux-labelled derived resources, delete Flux-applied resources and add "+
+			"ownerReferences to them; merged with built-in defaults")
 	fs.Float32Var(&opts.kubeAPIQPS, "kube-api-qps", 50.0, "The maximum queries-per-second of requests sent to the Kubernetes API.")
 	fs.IntVar(&opts.kubeAPIBurst, "kube-api-burst", 300, "The maximum burst queries-per-second of requests sent to the Kubernetes API.")
 	fs.StringVar(&opts.failurePolicy, "failure-policy", getEnv("FAILURE_POLICY", string(admissionregistrationv1.Ignore)),
@@ -239,38 +238,55 @@ func validateOptions(opts *webhookOptions) (admissionregistrationv1.FailurePolic
 	return vwcFailurePolicy, nil
 }
 
-// buildEffectiveExcludedNamespaces constructs the excluded-namespace list for
-// both the in-handler guard and VWC selector: built-ins, webhookNamespace,
-// fluxNamespace (when distinct), then deduplicated operator extras in order.
-func buildEffectiveExcludedNamespaces(webhookNamespace, fluxNamespace string, extras []string) []string {
-	mergedExtras := extras
-	if fluxNamespace != "" && fluxNamespace != webhookNamespace {
-		mergedExtras = append([]string{fluxNamespace}, extras...)
+func main() {
+	if err := run(ctrl.SetupSignalHandler(), os.Args[1:], os.Stdout, os.Stderr, ctrl.GetConfig); err != nil {
+		os.Exit(1)
 	}
-	return config.BuildExcludedNamespaces(webhookNamespace, mergedExtras)
 }
 
-func main() {
-	opts, err := parseOptions()
+// run is the whole program: it parses args, validates the configuration and
+// serves until ctx is cancelled. Whatever makes it stop is reported before it
+// returns — on stderr while there is no logger yet, through the logger after.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, restConfig func() (*rest.Config, error)) error {
+	fs := flag.NewFlagSet("flux-drift-webhook", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	opts, err := parseOptionsFrom(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return err
 	}
 
 	if opts.showVersion {
-		fmt.Println(formatVersion())
-		return
+		fmt.Fprintln(stdout, formatVersion())
+		return nil
 	}
 
 	log := logger.NewLogger(opts.loggerOptions)
 	logger.SetLogger(log)
 
+	if err := serve(ctx, opts, restConfig, log); err != nil {
+		log.Error(err, "flux-drift-webhook stopped")
+		return err
+	}
+	log.Info("shutdown complete")
+	return nil
+}
+
+// serve builds the manager the options describe and runs it until ctx is
+// cancelled and the shutdown delay has passed.
+func serve(ctx context.Context, opts webhookOptions, restConfig func() (*rest.Config, error), log logr.Logger) error {
 	// Fail fast on invalid VWC/runtime knobs: the apiserver would reject the SSA
 	// apply at runtime, which with failurePolicy Ignore degrades to silent fail-open.
 	vwcFailurePolicy, err := validateOptions(&opts)
 	if err != nil {
-		log.Error(err, "invalid configuration")
-		os.Exit(1)
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
+	systemControllerSAs, err := mergeSystemControllerSAs(opts.systemControllerSAs)
+	if err != nil {
+		return fmt.Errorf("invalid --system-controller-sas: %w", err)
 	}
 
 	effectiveWebhookNamespace := cmp.Or(opts.webhookNamespace, opts.fluxNamespace)
@@ -285,9 +301,12 @@ func main() {
 		"shutdownDelay", opts.shutdownDelay,
 	)
 
-	restConfig := ctrl.GetConfigOrDie()
-	restConfig.QPS = opts.kubeAPIQPS
-	restConfig.Burst = opts.kubeAPIBurst
+	cfg, err := restConfig()
+	if err != nil {
+		return fmt.Errorf("unable to load the Kubernetes client configuration: %w", err)
+	}
+	cfg.QPS = opts.kubeAPIQPS
+	cfg.Burst = opts.kubeAPIBurst
 
 	metricsOptions := metricsserver.Options{
 		BindAddress: opts.metricsAddr,
@@ -308,14 +327,14 @@ func main() {
 		},
 	}
 
-	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme,
 		// Serve unstructured reads (owning Kustomization/HelmRelease lookups)
 		// from the cache instead of hitting the API server on every request.
 		Client: client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 		// The informers are cluster-wide and grow with the GitOps estate, while
 		// the container runs under a small memory limit: cache only what the
-		// handler reads (owners stripped to three fields, namespaces
+		// handler reads (owners stripped to four fields, namespaces
 		// metadata-only, managedFields dropped everywhere). See
 		// webhookhandler.CacheOptions and the "Resource sizing" README section.
 		Cache:                  cacheOpts,
@@ -335,42 +354,16 @@ func main() {
 		RetryPeriod:                   &opts.leaderElectionOptions.RetryPeriod,
 	})
 	if err != nil {
-		log.Error(err, "unable to create manager")
-		os.Exit(1)
+		return fmt.Errorf("unable to create manager: %w", err)
 	}
 
 	m := metrics.NewMetrics()
 
-	effectiveSystemSAs, err := mergeSystemControllerSAs(opts.systemControllerSAs)
-	if err != nil {
-		log.Error(err, "invalid --system-controller-sas")
-		os.Exit(1)
-	}
-
-	reconcilerFallbackSAs := splitCSV(opts.defaultReconcilerSA)
-	if reconcilerFallbackSAs == nil {
-		// Pass a non-nil empty slice so an explicit --default-reconciler-sa=""
-		// disables fallback instead of triggering the handler's nil-default.
-		reconcilerFallbackSAs = []string{}
-	}
-
 	extraExcluded := splitCSV(opts.extraExcludedNamespaces)
-	effectiveExcludedNamespaces := buildEffectiveExcludedNamespaces(effectiveWebhookNamespace, opts.fluxNamespace, extraExcluded)
-
-	handler := &webhookhandler.DriftPreventionHandler{
-		Log:                   log.WithName("webhook"),
-		FluxNamespace:         opts.fluxNamespace,
-		AuditOnly:             opts.auditOnly,
-		Metrics:               m,
-		NamespaceLabel:        opts.namespaceLabel,
-		NamespaceLabelValue:   opts.namespaceLabelValue,
-		NamespaceFetchTimeout: opts.namespaceFetchTimeout,
-		Client:                mgr.GetClient(),
-		SystemControllerSAs:   effectiveSystemSAs,
-		ReconcilerFallbackSAs: reconcilerFallbackSAs,
-		ExcludedNamespaces:    effectiveExcludedNamespaces,
-		AllowDryRun:           opts.allowDryRun,
-	}
+	handler := newAdmissionHandler(opts, effectiveWebhookNamespace, systemControllerSAs)
+	handler.Log = log.WithName("webhook")
+	handler.Metrics = m
+	handler.Client = mgr.GetClient()
 
 	mgr.GetWebhookServer().Register(config.WebhookPath, &webhook.Admission{Handler: handler})
 
@@ -379,8 +372,7 @@ func main() {
 	// events/v1 recorder and satisfies k8s.io/client-go/tools/events.EventRecorder.
 	eventRecorder, err := events.NewRecorder(log.WithName("event-recorder"), "", "flux-drift-webhook", events.WithManager(mgr))
 	if err != nil {
-		log.Error(err, "unable to create event recorder")
-		os.Exit(1)
+		return fmt.Errorf("unable to create event recorder: %w", err)
 	}
 
 	if err := (&controller.WebhookConfigReconciler{
@@ -399,31 +391,26 @@ func main() {
 		TimeoutSeconds:          opts.webhookTimeout,
 		ExtraExcludedNamespaces: extraExcluded,
 	}).SetupWithManager(mgr); err != nil {
-		log.Error(err, "unable to setup webhook config controller")
-		os.Exit(1)
+		return fmt.Errorf("unable to setup webhook config controller: %w", err)
 	}
 
 	probes.SetupChecks(mgr, log)
 
 	gate, err := registerReadinessGates(mgr, mgr.GetWebhookServer().StartedChecker())
 	if err != nil {
-		log.Error(err, "unable to register readiness checks")
-		os.Exit(1)
+		return fmt.Errorf("unable to register readiness checks: %w", err)
 	}
 
-	sigCtx := ctrl.SetupSignalHandler()
-	warmInformerCaches(sigCtx, mgr.GetScheme(), mgr.GetCache(), log)
+	warmInformerCaches(ctx, mgr.GetScheme(), mgr.GetCache(), log)
 
-	mgrCtx, stopDrain := newDrainingContext(sigCtx, opts.shutdownDelay, gate, log)
+	mgrCtx, stopDrain := newDrainingContext(ctx, opts.shutdownDelay, gate, log)
 	defer stopDrain()
 
 	log.Info("starting manager")
 	if err := mgr.Start(mgrCtx); err != nil {
-		log.Error(err, "manager exited with error")
-		os.Exit(1)
+		return fmt.Errorf("manager exited with error: %w", err)
 	}
-
-	log.Info("shutdown complete")
+	return nil
 }
 
 type readyzRegistrar interface {
@@ -615,6 +602,25 @@ func splitCSV(csv string) []string {
 	return out
 }
 
+// newAdmissionHandler builds the admission handler the options describe,
+// without its logger, metrics and client. The namespaces it leaves alone are
+// those the ValidatingWebhookConfiguration excludes: the webhook's own, the
+// Flux namespace and the extra ones.
+func newAdmissionHandler(opts webhookOptions, webhookNamespace string, systemControllerSAs []string) *webhookhandler.DriftPreventionHandler {
+	return &webhookhandler.DriftPreventionHandler{
+		FluxNamespace:         opts.fluxNamespace,
+		AuditOnly:             opts.auditOnly,
+		NamespaceLabel:        opts.namespaceLabel,
+		NamespaceLabelValue:   opts.namespaceLabelValue,
+		NamespaceFetchTimeout: opts.namespaceFetchTimeout,
+		SystemControllerSAs:   systemControllerSAs,
+		ReconcilerFallbackSAs: splitCSV(opts.defaultReconcilerSA),
+		ExcludedNamespaces: config.BuildExcludedNamespaces(
+			webhookNamespace, opts.fluxNamespace, splitCSV(opts.extraExcludedNamespaces)),
+		AllowDryRun: opts.allowDryRun,
+	}
+}
+
 // mergeSystemControllerSAs returns the built-in default control-plane service
 // accounts unioned with any operator-supplied entries (CSV). Defaults are
 // always included so configuring extras never drops them.
@@ -626,14 +632,9 @@ func splitCSV(csv string) []string {
 // silently inert, producing unexplainable denies in production. Failing fast
 // at startup is the policy for exactly this class of mistake.
 func mergeSystemControllerSAs(csv string) ([]string, error) {
-	result := append([]string{}, config.DefaultSystemControllerServiceAccounts()...)
-	seen := make(map[string]bool, len(result))
-	for _, e := range result {
-		seen[e] = true
-	}
-	for _, e := range strings.Split(csv, ",") {
-		e = strings.TrimSpace(e)
-		if e == "" || seen[e] {
+	result := config.DefaultSystemControllerServiceAccounts()
+	for _, e := range splitCSV(csv) {
+		if slices.Contains(result, e) {
 			continue
 		}
 		if strings.HasPrefix(e, "system:serviceaccount:") {
@@ -649,7 +650,6 @@ func mergeSystemControllerSAs(csv string) ([]string, error) {
 						"full system: component username", e)
 			}
 		}
-		seen[e] = true
 		result = append(result, e)
 	}
 	return result, nil

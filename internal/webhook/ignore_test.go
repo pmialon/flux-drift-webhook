@@ -107,7 +107,8 @@ func TestRuleMatchesObject(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ruleMatchesObject(tt.target, depGVK, "web", "default", objLabels, objAnnotations)
+			budget := selectorRegexBudget
+			got, err := ruleMatchesObject(tt.target, depGVK, "web", "default", objLabels, objAnnotations, &budget)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("ruleMatchesObject(%v): expected error", tt.target)
@@ -124,7 +125,7 @@ func TestRuleMatchesObject(t *testing.T) {
 	}
 }
 
-func TestParseIgnoreRules(t *testing.T) {
+func TestParseOwnerIgnoreRules(t *testing.T) {
 	owner := &unstructured.Unstructured{Object: map[string]interface{}{
 		"spec": map[string]interface{}{
 			"ignore": []interface{}{
@@ -138,9 +139,9 @@ func TestParseIgnoreRules(t *testing.T) {
 		},
 	}}
 
-	rules := parseIgnoreRules(owner)
-	if len(rules) != 2 {
-		t.Fatalf("parseIgnoreRules: got %d rules, want 2", len(rules))
+	rules, err := parseOwnerIgnoreRules(owner, ManagedByKustomization)
+	if err != nil || len(rules) != 2 {
+		t.Fatalf("parseOwnerIgnoreRules: got %d rules (error %v), want 2", len(rules), err)
 	}
 	if rules[0].paths[0] != "/spec/replicas" || rules[0].target != nil {
 		t.Errorf("rule[0] = %+v, want paths=[/spec/replicas] target=nil", rules[0])
@@ -150,8 +151,8 @@ func TestParseIgnoreRules(t *testing.T) {
 	}
 
 	// No .spec.ignore -> no rules.
-	if got := parseIgnoreRules(&unstructured.Unstructured{Object: map[string]interface{}{}}); got != nil {
-		t.Errorf("parseIgnoreRules(no ignore) = %v, want nil", got)
+	if got, err := parseOwnerIgnoreRules(&unstructured.Unstructured{Object: map[string]interface{}{}}, ManagedByKustomization); got != nil || err != nil {
+		t.Errorf("parseOwnerIgnoreRules(no ignore) = (%v, %v), want (nil, nil)", got, err)
 	}
 }
 
@@ -255,5 +256,17 @@ func TestParseOwnerIgnoreRules_HelmAndFailClosed(t *testing.T) {
 	}}
 	if _, err := parseOwnerIgnoreRules(badPaths, ManagedByKustomization); err == nil {
 		t.Error("expected fail-closed error when ignore rule paths contains non-string")
+	}
+}
+
+func TestParseOwnerIgnoreRules_NoOwnerNoRules(t *testing.T) {
+	if rules, err := parseOwnerIgnoreRules(nil, ManagedByKustomization); err != nil || rules != nil {
+		t.Errorf("no owner: rules = %v, err = %v, want none", rules, err)
+	}
+	owner := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{"ignore": []any{map[string]any{"paths": []any{"/data"}}}},
+	}}
+	if rules, err := parseOwnerIgnoreRules(owner, "neither-owner-kind"); err != nil || rules != nil {
+		t.Errorf("unknown owner kind: rules = %v, err = %v, want none", rules, err)
 	}
 }

@@ -23,13 +23,17 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	admissionv1 "k8s.io/api/admission/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -42,9 +46,19 @@ import (
 	"github.com/pmialon/flux-drift-webhook/internal/metrics"
 )
 
-// DefaultNamespaceFetchTimeout is the default timeout for namespace label
-// lookups used by the optional namespace filter.
+// DefaultNamespaceFetchTimeout is the default of --namespace-fetch-timeout,
+// which bounds every cache-backed namespace and owner lookup.
 const DefaultNamespaceFetchTimeout = 2 * time.Second
+
+// ownerKindUnservedTTL is how long the handler remembers that the API server
+// does not serve an owner kind (see lookupOwner). Long enough to spare a burst
+// of requests the discovery round-trip each, short enough that a Flux
+// controller installed afterwards is seen within one reconciliation interval.
+const ownerKindUnservedTTL = 30 * time.Second
+
+// errOwnerKindUnserved is the remembered answer for an owner kind the API
+// server did not serve less than ownerKindUnservedTTL ago.
+var errOwnerKindUnserved = errors.New("owner kind was not served by the API server a moment ago")
 
 // DriftPreventionHandler is the admission webhook handler that prevents manual
 // drift on Flux-managed resources.
@@ -55,7 +69,7 @@ type DriftPreventionHandler struct {
 	Metrics               *metrics.Metrics
 	NamespaceLabel        string        // Optional: filter by namespace label key
 	NamespaceLabelValue   string        // Optional: filter by namespace label value
-	NamespaceFetchTimeout time.Duration // Timeout for namespace label lookups (default: 2s)
+	NamespaceFetchTimeout time.Duration // Timeout for namespace and owner lookups
 	Client                client.Client
 	// SystemControllerSAs is the effective allow-list of "namespace:name"
 	// control-plane service accounts permitted to CREATE resources that merely
@@ -66,24 +80,42 @@ type DriftPreventionHandler struct {
 	SystemControllerSAs []string
 	// ReconcilerFallbackSAs lists service account names accepted in the owning
 	// Kustomization/HelmRelease namespace when the owner cannot be read or sets
-	// no .spec.serviceAccountName. When nil, defaults to
-	// config.FluxReconcilerServiceAccounts(); set to a non-nil empty slice
-	// ([]string{}) to disable the fallback entirely.
+	// no .spec.serviceAccountName. Empty disables the fallback.
 	ReconcilerFallbackSAs []string
 	// ExcludedNamespaces lists namespaces skipped by the admission handler
 	// (aligned with the VWC namespaceSelector built by
-	// config.BuildExcludedNamespaces). When empty, falls back to
-	// config.ExcludedNamespaces().
+	// config.BuildExcludedNamespaces).
 	ExcludedNamespaces []string
 	// AllowDryRun allows server-side dry-run requests (e.g. kubectl diff /
 	// flux diff) with warnings instead of blocking them when true. Default
 	// false preserves fail-closed enforce behaviour on dry-run previews while
 	// still suppressing denial/conflict alert counters on dry-run requests.
 	AllowDryRun bool
+
+	// unservedOwnerKinds holds, per ManagedBy value, the time.Time until which
+	// the owner kind is taken as not served (see lookupOwner). The zero value
+	// is ready to use.
+	unservedOwnerKinds sync.Map
+	// now replaces time.Now in tests of that memory.
+	now func() time.Time
 }
 
 func isDryRun(req admission.Request) bool {
 	return req.DryRun != nil && *req.DryRun
+}
+
+// updatesMetadataSubresource reports whether req is the one kind of
+// sub-resource request that is evaluated: an UPDATE through one of
+// config.MetadataSubresources. The API server persists the metadata written
+// there on the parent of a built-in kind, so labels, annotations,
+// ownerReferences and finalizers can be rewritten without a request on the main
+// resource — enough to add the bypass annotation, strip the Flux labels or name
+// a new owner. Such a request carries the parent object as it would be stored
+// and goes through the same checks as any other UPDATE; the VWC only forwards
+// the ones that do change metadata. Every other sub-resource is out of scope.
+func updatesMetadataSubresource(req admission.Request) bool {
+	return req.Operation == admissionv1.Update &&
+		slices.Contains(config.MetadataSubresources(), req.SubResource)
 }
 
 // Handle evaluates an admission request and allows or denies it according to
@@ -97,12 +129,10 @@ func (h *DriftPreventionHandler) Handle(ctx context.Context, req admission.Reque
 		"kind", req.Kind.Kind,
 		"user", req.UserInfo.Username,
 		"dryRun", isDryRun(req),
+		"subResource", req.SubResource,
 	)
 
-	// Sub-resource requests (status, scale, ...) do not carry the parent object
-	// required for drift evaluation, and our VWC rules (Resources: ["*"]) do not
-	// select them. Allow defensively in case the rules ever change.
-	if req.SubResource != "" {
+	if req.SubResource != "" && !updatesMetadataSubresource(req) {
 		h.Metrics.RecordRequest(string(req.Operation), ReasonAllowedSubresource)
 		return admission.Allowed("subresource not subject to drift prevention")
 	}
@@ -121,11 +151,12 @@ func (h *DriftPreventionHandler) Handle(ctx context.Context, req admission.Reque
 	timer := h.Metrics.StartTimer(string(req.Operation))
 	defer timer.ObserveDuration()
 
-	if shouldSkip, resp := h.checkNamespaceScope(ctx, req, log); shouldSkip {
-		return resp
+	if !h.namespaceInScope(ctx, req, log) {
+		h.Metrics.RecordRequest(string(req.Operation), ReasonAllowedNamespaceFilter)
+		return admission.Allowed("namespace not in webhook scope")
 	}
 
-	objMeta, oldObjMeta, err := h.extractRequestMetadata(req)
+	objMeta, oldObjMeta, err := extractRequestMetadata(req)
 	if err != nil {
 		// Through buildResponse like every other fail-closed path: honoured in
 		// audit-only mode and visible in the metrics — a hard deny that skips
@@ -136,87 +167,68 @@ func (h *DriftPreventionHandler) Handle(ctx context.Context, req admission.Reque
 			"failed to extract metadata from request"}, log)
 	}
 
-	var fluxInfo FluxManagementInfo
-	if req.Operation == admissionv1.Update {
-		// On UPDATE, pre-request labels are authoritative: a request may strip
-		// or swap Flux ownership labels in the same payload, so the existing
-		// owner must be resolved first. Only fall back to the new labels when
-		// the existing object was unmanaged (initial adoption).
-		fluxInfo = GetFluxManagementInfo(oldObjMeta.Labels)
-		if !fluxInfo.IsManaged {
-			fluxInfo = GetFluxManagementInfo(objMeta.Labels)
-		}
-	} else {
-		fluxInfo = GetFluxManagementInfo(objMeta.Labels)
-	}
+	authoritativeLabels := ownershipLabels(req, objMeta, oldObjMeta)
+	fluxInfo := GetFluxManagementInfo(authoritativeLabels)
 	if !fluxInfo.IsManaged {
 		h.Metrics.RecordRequest(string(req.Operation), ReasonAllowedNotManaged)
 		return admission.Allowed("not managed by Flux")
 	}
 
 	log = log.WithValues("managedBy", fluxInfo.ManagedBy, "controller", fluxInfo.ControllerName)
-	decision := h.checkBypass(ctx, req, objMeta, oldObjMeta, fluxInfo, log)
+	decision := h.checkBypass(ctx, req, objMeta, oldObjMeta, authoritativeLabels, fluxInfo, log)
 
 	return h.buildResponse(req, decision, log)
 }
 
-func (h *DriftPreventionHandler) checkNamespaceScope(
-	ctx context.Context, req admission.Request, log logr.Logger,
-) (skip bool, resp admission.Response) {
+// ownershipLabels returns the labels that say who owns the object. On UPDATE
+// the pre-request labels are authoritative: a request may strip or swap the
+// Flux ownership labels in the same payload, so the existing owner must be
+// resolved first. The new labels only count when the existing object was
+// unmanaged (initial adoption).
+func ownershipLabels(req admission.Request, objMeta, oldObjMeta metav1.ObjectMeta) map[string]string {
+	if req.Operation == admissionv1.Update && GetFluxManagementInfo(oldObjMeta.Labels).IsManaged {
+		return oldObjMeta.Labels
+	}
+	return objMeta.Labels
+}
+
+// namespaceInScope reports whether the request's namespace is subject to drift
+// prevention. It fails CLOSED: when the scope cannot be determined (lookup or
+// payload error) the request stays in scope and is evaluated.
+func (h *DriftPreventionHandler) namespaceInScope(ctx context.Context, req admission.Request, log logr.Logger) bool {
 	// When creating a Namespace object, the API server sets req.Namespace to
 	// the new namespace's own name, which does not exist in the cluster cache
 	// yet. Evaluate exclusions and any --namespace-label filter directly
 	// against the request payload instead of querying the cache.
 	if req.Operation == admissionv1.Create && req.Kind.Group == "" && req.Kind.Kind == kindNamespace {
-		nsName := cmp.Or(req.Name, req.Namespace)
-		if slices.Contains(h.excludedNamespaces(), nsName) {
-			h.Metrics.RecordRequest(string(req.Operation), ReasonAllowedNamespaceFilter)
-			return true, admission.Allowed("namespace not in webhook scope")
+		if slices.Contains(h.ExcludedNamespaces, cmp.Or(req.Name, req.Namespace)) {
+			return false
 		}
 		if h.NamespaceLabel == "" {
-			return false, admission.Response{}
+			return true
 		}
 		var meta metav1.ObjectMeta
-		if err := h.extractMetadata(req.Object.Raw, &meta); err != nil {
-			// Fail closed: let Handle's extractRequestMetadata report
+		if err := extractMetadata(req.Object.Raw, &meta); err != nil {
+			// Let Handle's extractRequestMetadata report
 			// ReasonDeniedMetadataError through buildResponse.
-			return false, admission.Response{}
+			return true
 		}
-		if !h.namespaceLabelsMatch(meta.Labels) {
-			h.Metrics.RecordRequest(string(req.Operation), ReasonAllowedNamespaceFilter)
-			return true, admission.Allowed("namespace not in webhook scope")
-		}
-		return false, admission.Response{}
+		return h.namespaceLabelsMatch(meta.Labels)
 	}
-
-	// shouldProcessNamespace fails CLOSED: a namespace lookup error comes back
-	// with shouldProcess=true, so the request stays in scope and is evaluated
-	// rather than skipping protection. Only a clean "not in scope" verdict
-	// reaches the allow below — which is why the error needs no handling here
-	// (it is logged at the lookup site).
-	shouldProcess, _ := h.shouldProcessNamespace(ctx, req.Namespace, log)
-	if shouldProcess {
-		return false, admission.Response{}
-	}
-	h.Metrics.RecordRequest(string(req.Operation), ReasonAllowedNamespaceFilter)
-	return true, admission.Allowed("namespace not in webhook scope")
+	return h.shouldProcessNamespace(ctx, req.Namespace, log)
 }
 
-func (h *DriftPreventionHandler) extractRequestMetadata(
-	req admission.Request,
-) (metav1.ObjectMeta, metav1.ObjectMeta, error) {
-	var objMeta, oldObjMeta metav1.ObjectMeta
-
+func extractRequestMetadata(req admission.Request) (objMeta, oldObjMeta metav1.ObjectMeta, err error) {
 	if req.Operation == admissionv1.Delete {
-		return objMeta, oldObjMeta, h.extractMetadata(req.OldObject.Raw, &objMeta)
+		return objMeta, oldObjMeta, extractMetadata(req.OldObject.Raw, &objMeta)
 	}
 
-	if err := h.extractMetadata(req.Object.Raw, &objMeta); err != nil {
+	if err := extractMetadata(req.Object.Raw, &objMeta); err != nil {
 		return objMeta, oldObjMeta, err
 	}
 
 	if req.Operation == admissionv1.Update {
-		return objMeta, oldObjMeta, h.extractMetadata(req.OldObject.Raw, &oldObjMeta)
+		return objMeta, oldObjMeta, extractMetadata(req.OldObject.Raw, &oldObjMeta)
 	}
 
 	return objMeta, oldObjMeta, nil
@@ -271,10 +283,19 @@ func (h *DriftPreventionHandler) buildResponse(
 // (fail-closed), used by the DELETE and UPDATE paths.
 const messageManagedFieldsError = "failed to extract managed fields from Flux-managed resource"
 
+// ownerReferencesPath is where an ignore rule must point (/metadata/ownerReferences)
+// to let a non-Flux UPDATE name a new owner on a Flux-applied object.
+var ownerReferencesPath = fieldpath.MakePathOrDie("metadata", "ownerReferences")
+
 type decisionResult struct {
 	allowed bool
 	reason  string
 	message string
+}
+
+// denyf builds a deny decision with a formatted message.
+func denyf(reason, format string, args ...any) decisionResult {
+	return decisionResult{reason: reason, message: fmt.Sprintf(format, args...)}
 }
 
 func (h *DriftPreventionHandler) checkBypass(
@@ -282,16 +303,12 @@ func (h *DriftPreventionHandler) checkBypass(
 	req admission.Request,
 	objMeta metav1.ObjectMeta,
 	oldObjMeta metav1.ObjectMeta,
+	authoritativeLabels map[string]string,
 	fluxInfo FluxManagementInfo,
 	log logr.Logger,
 ) decisionResult {
-	authoritativeLabels := objMeta.Labels
-	if req.Operation == admissionv1.Update && GetFluxManagementInfo(oldObjMeta.Labels).IsManaged {
-		authoritativeLabels = oldObjMeta.Labels
-	}
-
 	if h.matchesAnyOwningFluxReconciler(ctx, req, authoritativeLabels, log) {
-		return h.checkFluxOwnership(req, objMeta, oldObjMeta)
+		return h.checkFluxOwnership(ctx, req, objMeta, oldObjMeta, log)
 	}
 
 	// Cross-owner conflict on UPDATE: a different Flux controller or tenant
@@ -301,19 +318,20 @@ func (h *DriftPreventionHandler) checkBypass(
 	// honoured and genuine conflicts emit denied_wrong_flux_controller + the
 	// ownership-conflict metric.
 	if req.Operation == admissionv1.Update &&
-		!isOwningController(req.Operation, objMeta.Labels, oldObjMeta.Labels) &&
+		!ownershipLabelsUnchanged(objMeta.Labels, oldObjMeta.Labels) &&
 		h.matchesAnyOwningFluxReconciler(ctx, req, objMeta.Labels, log) {
-		return h.checkFluxOwnership(req, objMeta, oldObjMeta)
+		return h.checkFluxOwnership(ctx, req, objMeta, oldObjMeta, log)
 	}
 
-	if d, ok := h.checkBypassAnnotation(req, objMeta, oldObjMeta); ok {
+	prior := priorAnnotations(req, objMeta, oldObjMeta)
+	if d, ok := bypassWaiver(prior); ok {
 		// Log at info level so bypass usage is auditable
-		log.Info("bypass annotation used", "user", req.UserInfo.Username)
+		log.Info("bypass annotation used")
 		return d
 	}
 
-	if d, ok := h.checkReconcileDisabled(req, objMeta, oldObjMeta, fluxInfo); ok {
-		log.Info("reconcile-disabled annotation honoured", "user", req.UserInfo.Username)
+	if d, ok := reconcileDisabledWaiver(prior, fluxInfo.ManagedBy); ok {
+		log.Info("reconcile-disabled annotation honoured")
 		return d
 	}
 
@@ -346,9 +364,16 @@ func (h *DriftPreventionHandler) matchesAnyOwningFluxReconciler(
 	return false
 }
 
+// checkFluxOwnership decides a request that comes from a Flux reconciler of the
+// object's current labels or, when the request changes them, of its new ones.
+// Such a requester may do anything but take an object over from another owner:
+// that takes a hand-off annotation delivered through Git, or a previous owner
+// that no longer exists.
 func (h *DriftPreventionHandler) checkFluxOwnership(
+	ctx context.Context,
 	req admission.Request,
 	objMeta, oldObjMeta metav1.ObjectMeta,
+	log logr.Logger,
 ) decisionResult {
 	if req.Operation == admissionv1.Update {
 		oldFluxInfo := GetFluxManagementInfo(oldObjMeta.Labels)
@@ -357,16 +382,26 @@ func (h *DriftPreventionHandler) checkFluxOwnership(
 			return decisionResult{true, ReasonAllowedOwningFluxController, "request from owning Flux controller"}
 		}
 
-		if !isOwningController(req.Operation, objMeta.Labels, oldObjMeta.Labels) {
+		if !ownershipLabelsUnchanged(objMeta.Labels, oldObjMeta.Labels) {
 			// Honour Git-applied hand-off annotations on the existing object so
 			// operators can intentionally transfer ownership between Flux
 			// reconcilers without tripping a permanent conflict.
-			if HasBypassAnnotation(oldObjMeta.Annotations) {
-				return decisionResult{true, ReasonAllowedBypassAnnotation, "bypass annotation present"}
+			if d, ok := bypassWaiver(oldObjMeta.Annotations); ok {
+				return d
 			}
-			if oldFluxInfo.ManagedBy == ManagedByKustomization && IsReconcileDisabled(oldObjMeta.Annotations) {
-				return decisionResult{true, ReasonAllowedReconcileDisabled,
-					"Flux reconciliation is disabled for this object (kustomize.toolkit.fluxcd.io/reconcile: disabled)"}
+			if d, ok := reconcileDisabledWaiver(oldObjMeta.Annotations, oldFluxInfo.ManagedBy); ok {
+				return d
+			}
+
+			// An owner deleted without pruning, or renamed, leaves its objects
+			// behind, and nobody can deliver a hand-off annotation on its behalf
+			// any more: denying would keep them out of reach of every later
+			// Kustomization or HelmRelease.
+			if h.ownersProvenAbsent(ctx, oldObjMeta.Labels, log) {
+				log.Info("adoption of a resource whose previous owner no longer exists",
+					"previousOwner", fluxOwnerKey(oldFluxInfo))
+				return decisionResult{true, ReasonAllowedOwningFluxController, fmt.Sprintf(
+					"request from a Flux reconciler; the previous owner %s no longer exists", fluxOwnerKey(oldFluxInfo))}
 			}
 
 			// Dual/multiple ownership: the Flux owner labels flipped between two
@@ -380,21 +415,32 @@ func (h *DriftPreventionHandler) checkFluxOwnership(
 					fluxOwnerKey(newFluxInfo),
 				)
 			}
-			return decisionResult{
-				allowed: false,
-				reason:  ReasonDeniedWrongFluxController,
-				message: fmt.Sprintf(
-					"Flux controller mismatch: resource managed by %s/%s, but modification attempted by different controller",
-					oldFluxInfo.ControllerNS, oldFluxInfo.ControllerName,
-				),
-			}
+			return denyf(ReasonDeniedWrongFluxController,
+				"Flux controller mismatch: resource managed by %s, but modification attempted by different controller", fluxOwnerKey(oldFluxInfo))
 		}
 	}
 	return decisionResult{true, ReasonAllowedOwningFluxController, "request from owning Flux controller"}
 }
 
-// fluxOwnerKey renders a Flux owner as "<namespace>/<name>" for metric labels,
-// or "<none>" when the object carries no Flux owner labels.
+// ownersProvenAbsent reports whether every owner the labels name is known not
+// to exist: the read answered NotFound for the object itself. An owner that
+// could not be read (no client, kind not served, timeout, any other error)
+// proves nothing.
+func (h *DriftPreventionHandler) ownersProvenAbsent(
+	ctx context.Context, labels map[string]string, log logr.Logger,
+) bool {
+	infos := GetAllFluxManagementInfos(labels)
+	for _, info := range infos {
+		if _, absent := h.lookupOwner(ctx, info, log); !absent {
+			return false
+		}
+	}
+	return len(infos) > 0
+}
+
+// fluxOwnerKey renders a Flux owner as "<namespace>/<name>" for decision
+// messages and metric labels, or "<none>" when the object carries no Flux owner
+// labels.
 func fluxOwnerKey(info FluxManagementInfo) string {
 	if !info.IsManaged {
 		return "<none>"
@@ -417,14 +463,17 @@ func (h *DriftPreventionHandler) isOwningFluxReconciler(
 		return true
 	}
 
+	// An impersonated reconciler lives in the owner's namespace, whether it is
+	// named by the owner or by the fallback list: any other service account is
+	// answered without reading the owner.
 	saNamespace, saName, ok := ParseServiceAccount(req.UserInfo)
-	if !ok {
+	if !ok || saNamespace != fluxInfo.ControllerNS {
 		return false
 	}
 
 	// Preferred: match the service account configured on the owning object.
-	if ns, name, found := h.owningReconcilerSA(ctx, fluxInfo, log); found {
-		return saNamespace == ns && saName == name
+	if name, found := h.owningReconcilerSA(ctx, fluxInfo, log); found {
+		return saName == name
 	}
 
 	// Fallback when the owner cannot be read or sets no serviceAccountName:
@@ -435,71 +484,96 @@ func (h *DriftPreventionHandler) isOwningFluxReconciler(
 	// owner — so the binding costs nothing even when the owner is unreadable.
 	// Without it, a SA named "flux-reconciler" in ANY namespace an attacker
 	// controls would count as the owning reconciler.
-	fallbackSAs := h.ReconcilerFallbackSAs
-	if fallbackSAs == nil {
-		fallbackSAs = config.FluxReconcilerServiceAccounts()
-	}
-	return saNamespace == fluxInfo.ControllerNS &&
-		slices.Contains(fallbackSAs, saName)
+	return slices.Contains(h.ReconcilerFallbackSAs, saName)
 }
 
 // owningReconcilerSA reads .spec.serviceAccountName from the owning
 // Kustomization/HelmRelease. The service account lives in the owner's namespace.
 func (h *DriftPreventionHandler) owningReconcilerSA(
 	ctx context.Context, fluxInfo FluxManagementInfo, log logr.Logger,
-) (namespace, name string, found bool) {
+) (name string, found bool) {
 	owner, ok := h.getOwner(ctx, fluxInfo, log)
 	if !ok {
-		return "", "", false
+		return "", false
 	}
-
-	sa, _, _ := unstructured.NestedString(owner.Object, "spec", "serviceAccountName")
-	if sa == "" {
-		return "", "", false
-	}
-	return fluxInfo.ControllerNS, sa, true
+	name, _, _ = unstructured.NestedString(owner.Object, ownerServiceAccountPath...)
+	return name, name != ""
 }
 
-// getOwner fetches the owning Kustomization/HelmRelease named by the Flux labels
-// through the controller-runtime cache. The same object backs reconciler-SA
-// resolution, inventory membership and .spec.ignore evaluation; cache-backed
-// reads keep repeat fetches within a request cheap.
+// getOwner returns the owning Kustomization/HelmRelease named by the Flux
+// labels, or false when it could not be read. See lookupOwner.
 func (h *DriftPreventionHandler) getOwner(
 	ctx context.Context, fluxInfo FluxManagementInfo, log logr.Logger,
 ) (*unstructured.Unstructured, bool) {
-	gvk, ok := ownerGVK(fluxInfo.ManagedBy)
+	owner, _ := h.lookupOwner(ctx, fluxInfo, log)
+	return owner, owner != nil
+}
+
+// lookupOwner reads the owning Kustomization/HelmRelease named by the Flux
+// labels. The same object backs reconciler-SA resolution, inventory membership
+// and .spec.ignore evaluation.
+//
+// The owner is returned compact (see compactOwner) whatever the client hands
+// back — a transformed object from the cache in production, a raw one from an
+// uncached or fake client — and must be treated as READ-ONLY: the read skips
+// the cache's deep copy, which cost every request from a service account a
+// copy of an inventory that can list tens of thousands of objects, so the
+// object is the informer's own. A client that is not a cache ignores the
+// option.
+//
+// absent is true only when the owner is proven not to exist: the read answered
+// NotFound for the object. It is false for every owner that merely could not
+// be read, which callers must not take for a deleted one.
+//
+// A kind the API server does not serve (no helm-controller, say) is remembered
+// for ownerKindUnservedTTL and answered without calling the client. Each such
+// read otherwise costs a discovery round-trip, behind a client-side rate
+// limiter that outlasts the lookup timeout, and the labels choosing the kind
+// are the requester's: a burst of them made the API server give up waiting
+// and, under failurePolicy Ignore, admit the requests.
+//
+// Every failure, remembered ones and NotFound included, is counted: the owner
+// is unreadable either way, and that is the root cause behind
+// denied_create_inventory_unavailable denials and lost .spec.ignore waivers,
+// which enforce rollouts need to tell from genuine squats without raising the
+// log level.
+func (h *DriftPreventionHandler) lookupOwner(
+	ctx context.Context, fluxInfo FluxManagementInfo, log logr.Logger,
+) (owner *unstructured.Unstructured, absent bool) {
+	kind, ok := ownerKind(fluxInfo.ManagedBy)
 	if !ok || h.Client == nil || fluxInfo.ControllerName == "" || fluxInfo.ControllerNS == "" {
 		return nil, false
 	}
 
-	fetchCtx, cancel := context.WithTimeout(ctx, cmp.Or(h.NamespaceFetchTimeout, DefaultNamespaceFetchTimeout))
-	defer cancel()
+	now := time.Now
+	if h.now != nil {
+		now = h.now
+	}
 
-	owner := &unstructured.Unstructured{}
-	owner.SetGroupVersionKind(gvk)
-	key := client.ObjectKey{Namespace: fluxInfo.ControllerNS, Name: fluxInfo.ControllerName}
-	if err := h.Client.Get(fetchCtx, key, owner); err != nil {
-		// Counted, not just logged at debug: an unreadable owner is the root
-		// cause behind denied_create_inventory_unavailable denials and lost
-		// .spec.ignore waivers, and enforce rollouts need to tell owner/cache
-		// trouble from genuine squats without raising the log level.
-		h.Metrics.RecordOwnerLookupError(gvk.Kind)
+	var err error
+	if until, found := h.unservedOwnerKinds.Load(kind.managedBy); found && now().Before(until.(time.Time)) {
+		err = errOwnerKindUnserved
+	} else {
+		fetchCtx, cancel := context.WithTimeout(ctx, h.NamespaceFetchTimeout)
+		defer cancel()
+
+		owner = &unstructured.Unstructured{}
+		owner.SetGroupVersionKind(kind.gvk)
+		key := client.ObjectKey{Namespace: fluxInfo.ControllerNS, Name: fluxInfo.ControllerName}
+		err = h.Client.Get(fetchCtx, key, owner, client.UnsafeDisableDeepCopy)
+		if meta.IsNoMatchError(err) {
+			h.unservedOwnerKinds.Store(kind.managedBy, now().Add(ownerKindUnservedTTL))
+		}
+	}
+	if err != nil {
+		h.Metrics.RecordOwnerLookupError(kind.gvk.Kind)
 		log.V(1).Info("could not read owning Flux object", "error", err)
-		return nil, false
+		// An uncached client answers 404 for a resource it has no route to as
+		// well; that one says nothing about the object.
+		return nil, apierrors.IsNotFound(err) &&
+			!apierrors.HasStatusCause(err, metav1.CauseTypeUnexpectedServerResponse)
 	}
-	return owner, true
-}
-
-// ownerGVK maps a Flux management kind to the GVK of the owning object.
-func ownerGVK(managedBy string) (schema.GroupVersionKind, bool) {
-	switch managedBy {
-	case ManagedByKustomization:
-		return schema.GroupVersionKind{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Kind: "Kustomization"}, true
-	case ManagedByHelmRelease:
-		return schema.GroupVersionKind{Group: "helm.toolkit.fluxcd.io", Version: "v2", Kind: "HelmRelease"}, true
-	default:
-		return schema.GroupVersionKind{}, false
-	}
+	return compactOwner(owner), false
 }
 
 // CachedObjectTypes returns every object the handler reads through the
@@ -508,69 +582,61 @@ func ownerGVK(managedBy string) (schema.GroupVersionKind, bool) {
 // for multi-tenant service-account resolution, the CREATE inventory veto and
 // the .spec.ignore waiver).
 //
-// The manager pre-warms these informers at startup. Kept next to ownerGVK so the
-// pre-warm list cannot silently drift from what the handler actually reads —
-// a type missing here is created lazily by the first request that needs it,
-// which pays the list+watch inline and, since every cache-backed check is
-// fail-closed, gets denied while it completes.
+// The manager pre-warms these informers at startup. The owners come from
+// fluxOwnerKinds, the table getOwner reads, so the pre-warm list cannot silently
+// drift from what the handler actually reads — a type missing here is created
+// lazily by the first request that needs it, which pays the list+watch inline
+// and, since every cache-backed check is fail-closed, gets denied while it
+// completes.
 //
 // Namespaces appear as PartialObjectMetadata: the handler reads them
 // metadata-only (see NamespaceMetadata), so the pre-warmed informer must be
 // the metadata one — pre-warming a full corev1.Namespace informer would sync
 // a cache the handler never reads.
 func CachedObjectTypes() []client.Object {
-	objs := []client.Object{NamespaceMetadata()}
-	for _, managedBy := range []string{ManagedByKustomization, ManagedByHelmRelease} {
-		gvk, ok := ownerGVK(managedBy)
-		if !ok {
-			continue
-		}
+	objs := make([]client.Object, 0, 1+len(fluxOwnerKinds))
+	objs = append(objs, NamespaceMetadata())
+	for _, kind := range fluxOwnerKinds {
 		owner := &unstructured.Unstructured{}
-		owner.SetGroupVersionKind(gvk)
+		owner.SetGroupVersionKind(kind.gvk)
 		objs = append(objs, owner)
 	}
 	return objs
 }
 
-func (h *DriftPreventionHandler) checkBypassAnnotation(
-	req admission.Request, objMeta, oldObjMeta metav1.ObjectMeta,
-) (decisionResult, bool) {
-	// Only the PRE-REQUEST state proves the annotation came through Git. On
-	// CREATE there is no pre-request state, so the annotation is never
-	// honoured — otherwise including it in the created object would defeat the
-	// CREATE protection (inventory squat veto included). On UPDATE the old
-	// object is checked to prevent single-step bypass attacks.
-	if req.Operation == admissionv1.Create {
-		return decisionResult{}, false
+// priorAnnotations returns the annotations of the PRE-REQUEST object — the only
+// state that proves an annotation came through Git. On CREATE there is none
+// (nil), so a protection-disabling annotation is never honoured there —
+// otherwise including it in the created object would defeat the CREATE
+// protection (inventory squat veto included). On UPDATE the old object is used
+// to prevent single-step bypass attacks.
+func priorAnnotations(req admission.Request, objMeta, oldObjMeta metav1.ObjectMeta) map[string]string {
+	switch req.Operation {
+	case admissionv1.Create:
+		return nil
+	case admissionv1.Update:
+		return oldObjMeta.Annotations
+	default:
+		// A DELETE carries only the old object, decoded into objMeta. Any other
+		// operation is allowed whatever is returned here.
+		return objMeta.Annotations
 	}
-	bypassMeta := objMeta
-	if req.Operation == admissionv1.Update {
-		bypassMeta = oldObjMeta
-	}
-	if HasBypassAnnotation(bypassMeta.Annotations) {
+}
+
+func bypassWaiver(prior map[string]string) (decisionResult, bool) {
+	if HasBypassAnnotation(prior) {
 		return decisionResult{true, ReasonAllowedBypassAnnotation, "bypass annotation present"}, true
 	}
 	return decisionResult{}, false
 }
 
-// checkReconcileDisabled honours kustomize.toolkit.fluxcd.io/reconcile:
+// reconcileDisabledWaiver honours kustomize.toolkit.fluxcd.io/reconcile:
 // disabled as a bypass for Kustomization-owned objects: kustomize-controller
 // skips such objects entirely, so drift prevention on them is incoherent —
-// Flux would neither correct nor reapply manual changes. The pre-request state
-// is authoritative (same anti-single-step rule as the bypass annotation), and
-// CREATE is never honoured. helm-controller has no per-object equivalent, so
-// HelmRelease-owned objects are unaffected.
-func (h *DriftPreventionHandler) checkReconcileDisabled(
-	req admission.Request, objMeta, oldObjMeta metav1.ObjectMeta, fluxInfo FluxManagementInfo,
-) (decisionResult, bool) {
-	if fluxInfo.ManagedBy != ManagedByKustomization || req.Operation == admissionv1.Create {
-		return decisionResult{}, false
-	}
-	meta := objMeta
-	if req.Operation == admissionv1.Update {
-		meta = oldObjMeta
-	}
-	if IsReconcileDisabled(meta.Annotations) {
+// Flux would neither correct nor reapply manual changes. helm-controller has no
+// per-object equivalent, so HelmRelease-owned objects are unaffected.
+func reconcileDisabledWaiver(prior map[string]string, managedBy string) (decisionResult, bool) {
+	if managedBy == ManagedByKustomization && IsReconcileDisabled(prior) {
 		return decisionResult{true, ReasonAllowedReconcileDisabled,
 			"Flux reconciliation is disabled for this object (kustomize.toolkit.fluxcd.io/reconcile: disabled)"}, true
 	}
@@ -591,9 +657,9 @@ func (h *DriftPreventionHandler) operationDecision(
 	case admissionv1.Update:
 		return h.checkUpdateFieldConflict(ctx, req, objMeta, oldObjMeta, fluxInfo, log)
 	case admissionv1.Delete:
-		return h.checkDeleteManaged(req, objMeta, fluxInfo, log)
+		return h.checkDeleteManaged(ctx, req, objMeta, fluxInfo, log)
 	default:
-		log.Info("unknown operation type received, allowing", "operation", req.Operation)
+		log.Info("unknown operation type received, allowing")
 		return decisionResult{true, ReasonAllowedUnknownOperation, "unknown operation, allowing"}
 	}
 }
@@ -628,32 +694,20 @@ func (h *DriftPreventionHandler) checkDerivedResourceCreate(
 ) decisionResult {
 	// Reject non-Flux CREATE requests that spoof a Flux SSA fieldManager
 	// (e.g. kubectl apply --server-side --field-manager=kustomize-controller).
-	if _, err := FluxManagedFields(objMeta.ManagedFields); err != nil {
+	if _, err := FluxManagedFields(objMeta.ManagedFields, true); err != nil {
 		log.Error(err, "failed to extract Flux managed fields on create")
 		return decisionResult{false, ReasonDeniedManagedFieldsError, messageManagedFieldsError}
 	}
-	if HasFluxApplyManager(objMeta.ManagedFields) {
-		log.Info("non-Flux CREATE spoofed Flux SSA fieldManager", "user", req.UserInfo.Username)
-		return decisionResult{
-			allowed: false,
-			reason:  ReasonDeniedManagedFieldsTampered,
-			message: fmt.Sprintf(
-				"cannot spoof Flux SSA fieldManager on resource creation (managed by %s/%s)",
-				fluxInfo.ControllerNS, fluxInfo.ControllerName,
-			),
-		}
+	if HasFluxManagerEntry(objMeta.ManagedFields) {
+		log.Info("non-Flux CREATE spoofed Flux SSA fieldManager")
+		return denyf(ReasonDeniedManagedFieldsTampered,
+			"cannot spoof Flux SSA fieldManager on resource creation (managed by %s)", fluxOwnerKey(fluxInfo))
 	}
 
 	found, available := h.ownerInventoryContains(ctx, req, objMeta, fluxInfo, log)
 	if available && found {
-		return decisionResult{
-			allowed: false,
-			reason:  ReasonDeniedCreateFluxLabels,
-			message: fmt.Sprintf(
-				"cannot create resource declared in the Flux inventory of %s/%s",
-				fluxInfo.ControllerNS, fluxInfo.ControllerName,
-			),
-		}
+		return denyf(ReasonDeniedCreateFluxLabels,
+			"cannot create resource declared in the Flux inventory of %s", fluxOwnerKey(fluxInfo))
 	}
 	if metav1.GetControllerOf(&objMeta) != nil {
 		return decisionResult{true, ReasonAllowedOwnedResource,
@@ -667,20 +721,16 @@ func (h *DriftPreventionHandler) checkDerivedResourceCreate(
 		return decisionResult{true, ReasonAllowedNotInOwnerInventory,
 			"object is not in the owning Flux inventory; Flux labels are inherited from a parent"}
 	}
-	return decisionResult{
-		allowed: false,
-		reason:  ReasonDeniedCreateInventoryUnavail,
-		message: fmt.Sprintf(
-			"cannot verify against the Flux inventory of %s/%s (owner unreadable or not yet reconciled); resource carries Flux management labels",
-			fluxInfo.ControllerNS, fluxInfo.ControllerName,
-		),
-	}
+	return denyf(ReasonDeniedCreateInventoryUnavail,
+		"cannot verify against the Flux inventory of %s (owner unreadable or not yet reconciled); resource carries Flux management labels", fluxOwnerKey(fluxInfo))
 }
 
 // ownerInventoryContains reports whether the object's cli-utils id appears in the
 // owning Kustomization/HelmRelease .status.inventory. The second return is true
 // only when that inventory could actually be read (a non-empty entries list), so
-// callers can distinguish "proven absent" from "could not determine".
+// callers can distinguish "proven absent" from "could not determine". The
+// compact owner holds the ids as one string: membership is a scan, with no copy
+// of an inventory that can list tens of thousands of objects.
 func (h *DriftPreventionHandler) ownerInventoryContains(
 	ctx context.Context, req admission.Request, objMeta metav1.ObjectMeta,
 	fluxInfo FluxManagementInfo, log logr.Logger,
@@ -690,8 +740,8 @@ func (h *DriftPreventionHandler) ownerInventoryContains(
 		return false, false
 	}
 
-	entries, _, err := unstructured.NestedSlice(owner.Object, "status", "inventory", "entries")
-	if err != nil || len(entries) == 0 {
+	inventory, _, _ := unstructured.NestedString(owner.Object, ownerInventoryPath...)
+	if inventory == "" {
 		return false, false
 	}
 
@@ -699,16 +749,7 @@ func (h *DriftPreventionHandler) ownerInventoryContains(
 		req.Kind.Group, req.Kind.Kind,
 		objectNamespace(req, objMeta), cmp.Or(objMeta.Name, req.Name),
 	)
-	for _, e := range entries {
-		entry, ok := e.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if entryID, _ := entry["id"].(string); entryID == id {
-			return true, true
-		}
-	}
-	return false, true
+	return inventoryContains(inventory, id), true
 }
 
 // objectNamespace returns the object's Kubernetes namespace for inventory IDs
@@ -750,14 +791,14 @@ func (h *DriftPreventionHandler) namespaceIsTerminating(ctx context.Context, nam
 		return false
 	}
 
-	fetchCtx, cancel := context.WithTimeout(ctx, cmp.Or(h.NamespaceFetchTimeout, DefaultNamespaceFetchTimeout))
+	fetchCtx, cancel := context.WithTimeout(ctx, h.NamespaceFetchTimeout)
 	defer cancel()
 
 	// Metadata-only read: served from the metadata informer, so the cache
 	// never stores namespace spec/status (see NamespaceMetadata).
 	ns := NamespaceMetadata()
 	if err := h.Client.Get(fetchCtx, client.ObjectKey{Name: namespace}, ns); err != nil {
-		log.V(1).Info("could not read namespace for terminating check", "namespace", namespace, "error", err)
+		log.V(1).Info("could not read namespace for terminating check", "error", err)
 		return false
 	}
 	return ns.DeletionTimestamp != nil
@@ -774,15 +815,15 @@ func (h *DriftPreventionHandler) namespaceIsTerminating(ctx context.Context, nam
 //     collector cascade, completed-Job cleanup by the TTL-after-finished and
 //     CronJob controllers) are legitimate lifecycle, not human drift.
 func (h *DriftPreventionHandler) checkDeleteManaged(
-	req admission.Request, objMeta metav1.ObjectMeta, fluxInfo FluxManagementInfo, log logr.Logger,
+	ctx context.Context, req admission.Request, objMeta metav1.ObjectMeta, fluxInfo FluxManagementInfo, log logr.Logger,
 ) decisionResult {
-	fluxManagedFields, err := FluxManagedFields(objMeta.ManagedFields)
+	fluxManagedFields, err := FluxManagedFields(objMeta.ManagedFields, ownedByHelmRelease(objMeta.Labels))
 	if err != nil {
 		log.Error(err, "failed to extract Flux managed fields")
 		return decisionResult{false, ReasonDeniedManagedFieldsError, messageManagedFieldsError}
 	}
 
-	if fluxManagedFields.Empty() {
+	if fluxManagedFields.Empty() && !h.helmInstallFolded(ctx, req, objMeta, log) {
 		log.V(1).Info("no Flux-managed fields found, label is inherited; allowing delete")
 		return decisionResult{true, ReasonAllowedNoFluxManagedFields,
 			"resource carries Flux labels by inheritance but was not applied by Flux; deletion allowed"}
@@ -792,19 +833,13 @@ func (h *DriftPreventionHandler) checkDeleteManaged(
 	// cleanup) legitimately delete Flux-applied resources as part of normal
 	// cluster lifecycle. Humans and tenants never carry these identities.
 	if IsSystemController(req.UserInfo, h.SystemControllerSAs) {
-		log.V(1).Info("delete by recognised control-plane controller; allowing", "user", req.UserInfo.Username)
+		log.V(1).Info("delete by recognised control-plane controller; allowing")
 		return decisionResult{true, ReasonAllowedSystemController,
 			"deletion by a recognised Kubernetes control-plane controller"}
 	}
 
-	return decisionResult{
-		allowed: false,
-		reason:  ReasonDeniedDeleteFluxManaged,
-		message: fmt.Sprintf(
-			"cannot delete Flux-managed resource (managed by %s/%s)",
-			fluxInfo.ControllerNS, fluxInfo.ControllerName,
-		),
-	}
+	return denyf(ReasonDeniedDeleteFluxManaged,
+		"cannot delete Flux-managed resource (managed by %s)", fluxOwnerKey(fluxInfo))
 }
 
 // checkUpdateFieldConflict allows updates to fields NOT managed by Flux
@@ -822,45 +857,31 @@ func (h *DriftPreventionHandler) checkUpdateFieldConflict(
 	fluxInfo FluxManagementInfo,
 	log logr.Logger,
 ) decisionResult {
-	fluxManagedFields, err := FluxManagedFields(oldObjMeta.ManagedFields)
-	if err != nil {
-		log.Error(err, "failed to extract Flux managed fields")
-		return decisionResult{false, ReasonDeniedManagedFieldsError, messageManagedFieldsError}
-	}
-
 	// Reject non-Flux UPDATEs that introduce a new Flux SSA fieldManager or
 	// expand an existing Flux manager's field ownership (e.g. kubectl apply
 	// --server-side --field-manager=kustomize-controller). Runs before the
 	// empty-managedFields check so inherited-label resources cannot be
 	// retroactively forged with a Flux manager.
-	addedFluxFields, spoofedMgr, err := CheckFluxManagedFieldsTampering(oldObjMeta.ManagedFields, objMeta.ManagedFields)
+	flux, err := CompareFluxManagedFields(oldObjMeta.ManagedFields, objMeta.ManagedFields,
+		ownedByHelmRelease(ownershipLabels(req, objMeta, oldObjMeta)), ownFluxFieldManager(req.UserInfo, h.FluxNamespace))
 	if err != nil {
-		log.Error(err, "failed to validate Flux managed fields on update")
+		log.Error(err, "failed to extract Flux managed fields")
 		return decisionResult{false, ReasonDeniedManagedFieldsError, messageManagedFieldsError}
 	}
+	if flux, err = h.withFoldedHelmInstall(ctx, req, objMeta, oldObjMeta, flux, log); err != nil {
+		log.Error(err, "failed to extract folded managed fields")
+		return decisionResult{false, ReasonDeniedManagedFieldsError, messageManagedFieldsError}
+	}
+	fluxManagedFields, newFluxFields, addedFluxFields, spoofedMgr := flux.Old, flux.New, flux.Added, flux.SpoofedManager
 	if spoofedMgr != "" {
-		log.Info("non-Flux UPDATE spoofed Flux SSA fieldManager",
-			"manager", spoofedMgr, "user", req.UserInfo.Username)
-		return decisionResult{
-			allowed: false,
-			reason:  ReasonDeniedManagedFieldsTampered,
-			message: fmt.Sprintf(
-				"cannot spoof Flux SSA fieldManager %q (managed by %s/%s)",
-				spoofedMgr, fluxInfo.ControllerNS, fluxInfo.ControllerName,
-			),
-		}
+		log.Info("non-Flux UPDATE spoofed Flux SSA fieldManager", "manager", spoofedMgr)
+		return denyf(ReasonDeniedManagedFieldsTampered,
+			"cannot spoof Flux SSA fieldManager %q (managed by %s)", spoofedMgr, fluxOwnerKey(fluxInfo))
 	}
 	if !addedFluxFields.Empty() {
-		log.Info("non-Flux UPDATE expanded Flux SSA field ownership",
-			"addedFields", addedFluxFields.String(), "user", req.UserInfo.Username)
-		return decisionResult{
-			allowed: false,
-			reason:  ReasonDeniedManagedFieldsTampered,
-			message: fmt.Sprintf(
-				"cannot expand Flux SSA field ownership (managed by %s/%s): %s",
-				fluxInfo.ControllerNS, fluxInfo.ControllerName, addedFluxFields.String(),
-			),
-		}
+		log.Info("non-Flux UPDATE expanded Flux SSA field ownership", "addedFields", describeFields(addedFluxFields))
+		return denyf(ReasonDeniedManagedFieldsTampered,
+			"cannot expand Flux SSA field ownership (managed by %s): %s", fluxOwnerKey(fluxInfo), describeFields(addedFluxFields))
 	}
 
 	if fluxManagedFields.Empty() {
@@ -868,70 +889,83 @@ func (h *DriftPreventionHandler) checkUpdateFieldConflict(
 		return decisionResult{true, ReasonAllowedNoFluxManagedFields, "no Flux-managed fields detected"}
 	}
 
-	// Protection-disabling annotations (drift-prevention bypass, reconcile:
-	// disabled) may only be introduced through Git: Flux applies them and the
-	// request is then allowed as the owning reconciler before reaching this
-	// check. A non-Flux UPDATE adding one never overlaps the Flux field set
-	// (Flux never applied that key), yet it would disarm drift prevention for
-	// every subsequent request — a two-step bypass.
-	if key, added := protectionDisablingAnnotationAdded(oldObjMeta.Annotations, objMeta.Annotations); added {
-		log.Info("protection-disabling annotation added by non-Flux requester",
-			"annotation", key, "user", req.UserInfo.Username)
-		return decisionResult{
-			allowed: false,
-			reason:  ReasonDeniedBypassAnnotationAdded,
-			message: fmt.Sprintf(
-				"the %s annotation must be applied via Git (managed by %s/%s), not added directly",
-				key, fluxInfo.ControllerNS, fluxInfo.ControllerName,
-			),
-		}
+	// Protection-disabling metadata — the drift-prevention bypass annotation and
+	// the Flux opt-out markers (reconcile: disabled, ssa: ignore, prune:
+	// disabled, driftDetection: disabled) — must not be introduced by a non-Flux
+	// UPDATE. It never overlaps the Flux field set (Flux never applied that
+	// key), yet it would disarm drift prevention, or Flux's own reconciliation
+	// of the object, for every subsequent request — a two-step bypass.
+	if key, added := protectionDisablingMetadataAdded(oldObjMeta, objMeta); added {
+		log.Info("protection-disabling metadata added by non-Flux requester", "key", key)
+		return denyf(ReasonDeniedBypassAnnotationAdded,
+			"%s must not be added by hand to a Flux-managed resource (managed by %s); "+
+				"to bypass drift prevention, apply %s: %s via Git",
+			key, fluxOwnerKey(fluxInfo), config.BypassAnnotation, config.BypassValue)
 	}
 
 	// Never let a non-Flux UPDATE strip or swap the Flux ownership labels, even
 	// when the owning Kustomization's .spec.ignore waives broad paths such as
 	// "/metadata/labels" or "".
-	if !isOwningController(req.Operation, objMeta.Labels, oldObjMeta.Labels) {
-		log.Info("non-Flux UPDATE attempted to modify Flux ownership labels",
-			"user", req.UserInfo.Username)
-		return decisionResult{
-			allowed: false,
-			reason:  ReasonDeniedUpdateFluxManaged,
-			message: fmt.Sprintf(
-				"cannot modify Flux ownership labels (managed by %s/%s)",
-				fluxInfo.ControllerNS, fluxInfo.ControllerName,
-			),
-		}
+	if !ownershipLabelsUnchanged(objMeta.Labels, oldObjMeta.Labels) {
+		log.Info("non-Flux UPDATE attempted to modify Flux ownership labels")
+		return denyf(ReasonDeniedUpdateFluxManaged,
+			"cannot modify Flux ownership labels (managed by %s)", fluxOwnerKey(fluxInfo))
 	}
 
-	modifiedFields, parseDenied := h.parseAndDiff(req, log)
+	modifiedFields, parseDenied := parseAndDiff(req, log)
 	if parseDenied != nil {
 		return *parseDenied
 	}
 
-	conflict := GetConflictingFields(modifiedFields, fluxManagedFields)
+	// An object being deleted waits only for its finalizers: the deletion was
+	// let through already, and whoever lifts a finalizer — its controller, or
+	// an admin unblocking a stuck deletion — decides nothing about what Git
+	// declares. Refused, a finalizer Git declares could never be removed: the
+	// object stayed Terminating for good, Flux having no way to reach an object
+	// it has pruned. (The API server accepts no new finalizer at that point.)
+	deleting := fieldpath.NewSet()
+	if IsBeingDeleted(oldObjMeta) {
+		deleting = finalizerFields
+	}
+	declared := GetConflictingFields(modifiedFields, fluxManagedFields)
+	conflict := WaiveIgnoredConflicts(declared, deleting)
+
+	// Naming a new owner hands the object to the garbage collector, which
+	// deletes it once that owner is gone (or at once when it never existed) —
+	// under an identity the DELETE check lets through. Only the identities
+	// allowed to delete Flux-applied objects may do so.
+	ownerAdded := ownerReferenceAdded(oldObjMeta.OwnerReferences, objMeta.OwnerReferences) &&
+		!IsSystemController(req.UserInfo, h.SystemControllerSAs)
 
 	// The owning Kustomization may exclude some fields from drift detection via
 	// .spec.ignore (Flux DriftIgnoreRules); Flux neither corrects nor reapplies
 	// those, so the webhook must not block them either. Resolve the ignore set
-	// only when there is a conflict to waive, keeping the owner fetch off the
+	// only when there is something to waive, keeping the owner fetch off the
 	// common no-conflict path. The same set is applied to the managedFields
 	// tampering check below: a legitimate edit to an ignored field transfers that
 	// field out of Flux's managedFields on the new object, which must not read as
 	// tampering.
-	ignoreSet := fieldpath.NewSet()
-	if !conflict.Empty() {
-		ignoreSet = h.driftIgnoreSet(ctx, req, oldObjMeta, fluxInfo, log)
+	ignoreSet := deleting
+	if !conflict.Empty() || ownerAdded {
+		ignoreSet = deleting.Union(h.driftIgnoreSet(ctx, req, oldObjMeta, fluxInfo, log))
 	}
 
 	if remaining := WaiveIgnoredConflicts(conflict, ignoreSet); !remaining.Empty() {
-		log.Info("update conflicts with Flux-managed fields",
-			"conflictingFields", remaining.String(), "user", req.UserInfo.Username)
-		return decisionResult{
-			allowed: false,
-			reason:  ReasonDeniedUpdateFluxManaged,
-			message: fmt.Sprintf("cannot modify Flux-managed fields (managed by %s/%s): %s",
-				fluxInfo.ControllerNS, fluxInfo.ControllerName, remaining.String()),
-		}
+		log.Info("update conflicts with Flux-managed fields", "conflictingFields", describeFields(remaining))
+		return denyf(ReasonDeniedUpdateFluxManaged,
+			"cannot modify Flux-managed fields (managed by %s): %s", fluxOwnerKey(fluxInfo), describeFields(remaining))
+	}
+
+	// Only an ignore rule naming /metadata/ownerReferences itself waives the
+	// owner check: a broad pointer ("" or /metadata) says nothing about letting
+	// the garbage collector delete the object.
+	if ownerAdded && !ignoreSet.Has(ownerReferencesPath) {
+		log.Info("non-Flux UPDATE added an ownerReference to a Flux-applied resource")
+		return denyf(ReasonDeniedOwnerReferenceAdded,
+			"cannot add an ownerReference to a Flux-managed resource (managed by %s): "+
+				"the garbage collector would delete it along with that owner; to allow it, list "+
+				"/metadata/ownerReferences in the ignore rules of the owning Flux resource",
+			fluxOwnerKey(fluxInfo))
 	}
 
 	// No (non-ignored) value conflict, yet the Flux entry shrank between old and
@@ -940,43 +974,121 @@ func (h *DriftPreventionHandler) checkUpdateFieldConflict(
 	// Legitimate ownership transfers only accompany a value change caught above —
 	// so any remaining shrinkage (beyond ignored fields) would silently disarm the
 	// field check for every later request.
-	newFluxFields, err := FluxManagedFields(objMeta.ManagedFields)
-	if err != nil {
-		log.Error(err, "failed to extract Flux managed fields from new object")
-		return decisionResult{false, ReasonDeniedManagedFieldsError, messageManagedFieldsError}
-	}
-	removedRaw := fluxManagedFields.Difference(newFluxFields)
-	var removed *fieldpath.Set
-	if ignoreSet.Has(fieldpath.Path{}) {
-		// A root "" ignore pointer waives value conflicts on modified fields,
-		// but must not waive wiping managedFields on untouched fields.
-		removed = removedRaw.Difference(GetConflictingFields(modifiedFields, removedRaw))
-	} else {
-		removed = WaiveIgnoredConflicts(removedRaw, ignoreSet)
-	}
+	removed := WaiveIgnoredConflicts(fluxManagedFields.Difference(newFluxFields), ignoreSet)
 	if !removed.Empty() {
-		log.Info("update releases Flux-managed fields without a value change",
-			"releasedFields", removed.String(), "user", req.UserInfo.Username)
-		return decisionResult{
-			allowed: false,
-			reason:  ReasonDeniedManagedFieldsTampered,
-			message: fmt.Sprintf(
-				"cannot release Flux field ownership (managed by %s/%s): %s",
-				fluxInfo.ControllerNS, fluxInfo.ControllerName, removed.String()),
-		}
+		log.Info("update releases Flux-managed fields without a value change", "releasedFields", describeFields(removed))
+		return denyf(ReasonDeniedManagedFieldsTampered,
+			"cannot release Flux field ownership (managed by %s): %s", fluxOwnerKey(fluxInfo), describeFields(removed))
 	}
 
-	if !conflict.Empty() {
+	if !conflict.Empty() || ownerAdded {
 		log.Info("update conflicts waived by Flux drift ignore rules",
-			"waivedFields", conflict.String(), "user", req.UserInfo.Username)
+			"waivedFields", conflict.String(), "ownerReferenceAdded", ownerAdded)
 		return decisionResult{true, ReasonAllowedDriftIgnoredField,
 			"modified fields are excluded from drift detection by the owning Flux resource's ignore rules"}
 	}
 
-	log.V(1).Info("update does not affect Flux-managed fields, allowing", "user", req.UserInfo.Username)
+	if !declared.Empty() {
+		log.V(1).Info("finalizers lifted from an object being deleted, allowing", "fields", declared.String())
+		return decisionResult{true, ReasonAllowedDeletionInProgress,
+			"resource already being deleted; its finalizers may be removed"}
+	}
+
+	log.V(1).Info("update does not affect Flux-managed fields, allowing")
 	return decisionResult{true, ReasonAllowedNoFieldConflict,
 		"modified fields do not overlap with Flux-managed fields"}
 }
+
+// helmInstallFolded reports whether meta is an object of a Helm release whose
+// helm-controller entry the API server folded away (see helmEntryFolded), on
+// unless the HelmRelease itself says otherwise: only an inventory that could
+// be read and does not list the object proves that it carries the labels by
+// inheritance and happens to have many writers.
+func (h *DriftPreventionHandler) helmInstallFolded(
+	ctx context.Context, req admission.Request, meta metav1.ObjectMeta, log logr.Logger,
+) bool {
+	return helmEntryFolded(meta.ManagedFields) && h.helmReleaseDeclares(ctx, req, meta, log)
+}
+
+// helmReleaseDeclares reports whether the object may be one the HelmRelease
+// named by the labels of meta installed: its inventory lists it, or cannot be
+// read. An unreadable inventory proves nothing either way, and an object whose
+// helm-controller entry is intact stays guarded without it — so does this one.
+func (h *DriftPreventionHandler) helmReleaseDeclares(
+	ctx context.Context, req admission.Request, meta metav1.ObjectMeta, log logr.Logger,
+) bool {
+	for _, info := range GetAllFluxManagementInfos(meta.Labels) {
+		if info.ManagedBy != ManagedByHelmRelease {
+			continue
+		}
+		if found, available := h.ownerInventoryContains(ctx, req, meta, info, log); found || !available {
+			return true
+		}
+	}
+	return false
+}
+
+// withFoldedHelmInstall completes flux for an object of a Helm release whose
+// managedFields are folded, before or by this request, unless the HelmRelease
+// inventory was read and does not list it. What the folded entry holds then stands for what Helm
+// installed — along with what every other folded writer owned, which is pinned
+// too until the next Helm upgrade writes a fresh entry: the safe side of not
+// knowing. Counting it on the new object keeps the write that triggers the
+// fold from being read as Flux releasing its fields.
+func (h *DriftPreventionHandler) withFoldedHelmInstall(
+	ctx context.Context, req admission.Request, objMeta, oldObjMeta metav1.ObjectMeta,
+	flux FluxFieldChange, log logr.Logger,
+) (FluxFieldChange, error) {
+	foldedBefore, foldedAfter := helmEntryFolded(oldObjMeta.ManagedFields), helmEntryFolded(objMeta.ManagedFields)
+	if flux.SpoofedManager != "" || (!foldedBefore && !foldedAfter) || !h.helmReleaseDeclares(ctx, req, oldObjMeta, log) {
+		return flux, nil
+	}
+	log.Info("helm-controller's managedFields entry is folded; reading the folded entry as the Helm install")
+	if foldedAfter {
+		folded, err := foldedFields(objMeta.ManagedFields)
+		if err != nil {
+			return flux, err
+		}
+		flux.New = flux.New.Union(folded)
+	}
+	if foldedBefore {
+		folded, err := foldedFields(oldObjMeta.ManagedFields)
+		if err != nil {
+			return flux, err
+		}
+		flux.Old = flux.Old.Union(folded)
+	}
+	return flux, nil
+}
+
+// maxDescribedFields bounds the field paths named in a denial and its log line:
+// the request decides how many there are, and a hundred thousand of them made
+// megabytes of response, log and garbage.
+const maxDescribedFields = 20
+
+// describeFields lists the first paths of set, and counts the rest.
+func describeFields(set *fieldpath.Set) string {
+	var b strings.Builder
+	n := 0
+	set.Iterate(func(p fieldpath.Path) {
+		if n < maxDescribedFields {
+			if n > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(p.String())
+		}
+		n++
+	})
+	if n > maxDescribedFields {
+		fmt.Fprintf(&b, "\n(and %d more)", n-maxDescribedFields)
+	}
+	return b.String()
+}
+
+// finalizerFields are the fields an object being deleted waits on: its
+// finalizers and, for a Namespace, those of its spec, which the namespace
+// controller empties through the finalize sub-resource.
+var finalizerFields = fieldpath.NewSet(finalizersPath, fieldpath.MakePathOrDie("spec", "finalizers"))
 
 // driftIgnoreSet returns the field paths the owning Kustomization (.spec.ignore)
 // or HelmRelease (.spec.driftDetection.ignore) excludes from drift detection
@@ -992,9 +1104,6 @@ func (h *DriftPreventionHandler) driftIgnoreSet(
 	fluxInfo FluxManagementInfo,
 	log logr.Logger,
 ) *fieldpath.Set {
-	if fluxInfo.ManagedBy != ManagedByKustomization && fluxInfo.ManagedBy != ManagedByHelmRelease {
-		return fieldpath.NewSet()
-	}
 	owner, ok := h.getOwner(ctx, fluxInfo, log)
 	if !ok {
 		return fieldpath.NewSet()
@@ -1004,14 +1113,11 @@ func (h *DriftPreventionHandler) driftIgnoreSet(
 		log.V(1).Info("malformed drift ignore rules; not waiving", "error", err)
 		return fieldpath.NewSet()
 	}
-	if len(rules) == 0 {
-		return fieldpath.NewSet()
-	}
 
 	gvk := schema.GroupVersionKind{Group: req.Kind.Group, Version: req.Kind.Version, Kind: req.Kind.Kind}
 	ignoreSet, err := ignoreSetForObject(
 		rules, gvk,
-		cmp.Or(oldObjMeta.Name, req.Name), objectNamespace(req, oldObjMeta),
+		oldObjMeta.Name, objectNamespace(req, oldObjMeta),
 		oldObjMeta.Labels, oldObjMeta.Annotations,
 	)
 	if err != nil {
@@ -1025,9 +1131,7 @@ func (h *DriftPreventionHandler) driftIgnoreSet(
 // a parse failure yields the deny decision directly (nil on success). Uses
 // sigs.k8s.io/json.UnmarshalCaseSensitivePreserveInts so int64 values > 2^53
 // are preserved exactly instead of colliding after float64 rounding.
-func (h *DriftPreventionHandler) parseAndDiff(
-	req admission.Request, log logr.Logger,
-) (*fieldpath.Set, *decisionResult) {
+func parseAndDiff(req admission.Request, log logr.Logger) (*fieldpath.Set, *decisionResult) {
 	oldObj := &unstructured.Unstructured{}
 	if err := sigsjson.UnmarshalCaseSensitivePreserveInts(req.OldObject.Raw, &oldObj.Object); err != nil {
 		log.Error(err, "failed to parse old object for field diff")
@@ -1045,28 +1149,19 @@ func (h *DriftPreventionHandler) parseAndDiff(
 	return ComputeFieldDiff(oldObj, newObj), nil
 }
 
-// isOwningController returns false if Flux management labels changed between
-// old and new objects, indicating an ownership conflict.
-func isOwningController(operation admissionv1.Operation, newLabels, oldLabels map[string]string) bool {
-	if operation != admissionv1.Update {
-		return true
-	}
-
-	for _, key := range []string{
-		config.KustomizeLabelName,
-		config.KustomizeLabelNamespace,
-		config.HelmLabelName,
-		config.HelmLabelNamespace,
-	} {
-		if oldLabels[key] != newLabels[key] {
+// ownershipLabelsUnchanged returns false if Flux management labels changed
+// between old and new objects, indicating an ownership conflict.
+func ownershipLabelsUnchanged(newLabels, oldLabels map[string]string) bool {
+	for _, kind := range fluxOwnerKinds {
+		if oldLabels[kind.nameLabel] != newLabels[kind.nameLabel] ||
+			oldLabels[kind.namespaceLabel] != newLabels[kind.namespaceLabel] {
 			return false
 		}
 	}
-
 	return true
 }
 
-func (h *DriftPreventionHandler) extractMetadata(raw []byte, meta *metav1.ObjectMeta) error {
+func extractMetadata(raw []byte, meta *metav1.ObjectMeta) error {
 	var env struct {
 		Metadata json.RawMessage `json:"metadata"`
 	}
@@ -1083,50 +1178,37 @@ func (h *DriftPreventionHandler) extractMetadata(raw []byte, meta *metav1.Object
 	return nil
 }
 
-func (h *DriftPreventionHandler) shouldProcessNamespace(ctx context.Context, namespace string, log logr.Logger) (bool, error) {
+func (h *DriftPreventionHandler) shouldProcessNamespace(ctx context.Context, namespace string, log logr.Logger) bool {
 	// Cluster-scoped objects (empty namespace) are always in scope: the
 	// namespace label filter is a namespaced-only concept and must not trigger
 	// a lookup of a namespace named "".
 	if namespace == "" {
-		return true, nil
+		return true
 	}
 
-	if slices.Contains(h.excludedNamespaces(), namespace) {
-		return false, nil
+	if slices.Contains(h.ExcludedNamespaces, namespace) {
+		return false
 	}
 
 	if h.NamespaceLabel == "" {
-		return true, nil
+		return true
 	}
 
-	fetchCtx, cancel := context.WithTimeout(ctx, cmp.Or(h.NamespaceFetchTimeout, DefaultNamespaceFetchTimeout))
+	fetchCtx, cancel := context.WithTimeout(ctx, h.NamespaceFetchTimeout)
 	defer cancel()
 
 	// Metadata-only read, like namespaceIsTerminating: the label filter needs
 	// nothing beyond metadata.
 	ns := NamespaceMetadata()
 	if err := h.Client.Get(fetchCtx, client.ObjectKey{Name: namespace}, ns); err != nil {
-		log.Error(err, "failed to get namespace", "namespace", namespace)
-		return true, err
+		log.Error(err, "failed to get namespace")
+		return true
 	}
 
-	return h.namespaceLabelsMatch(ns.Labels), nil
-}
-
-func (h *DriftPreventionHandler) excludedNamespaces() []string {
-	if len(h.ExcludedNamespaces) > 0 {
-		return h.ExcludedNamespaces
-	}
-	return config.ExcludedNamespaces()
+	return h.namespaceLabelsMatch(ns.Labels)
 }
 
 func (h *DriftPreventionHandler) namespaceLabelsMatch(labels map[string]string) bool {
-	labelValue, hasLabel := labels[h.NamespaceLabel]
-	if !hasLabel {
-		return false
-	}
-	if h.NamespaceLabelValue != "" && labelValue != h.NamespaceLabelValue {
-		return false
-	}
-	return true
+	value, ok := labels[h.NamespaceLabel]
+	return ok && (h.NamespaceLabelValue == "" || value == h.NamespaceLabelValue)
 }

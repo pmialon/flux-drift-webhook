@@ -30,10 +30,6 @@ const (
 	WebhookPath = "/validate"
 	// DefaultWebhookPort is the default TLS port for the admission webhook server.
 	DefaultWebhookPort = 9443
-	// DefaultMetricsPort is the default HTTP port for Prometheus metrics.
-	DefaultMetricsPort = 8080
-	// DefaultHealthPort is the default HTTP port for /healthz and /readyz probes.
-	DefaultHealthPort = 8081
 	// DefaultCertDir is the default directory containing TLS cert/key files.
 	DefaultCertDir = "/certs"
 
@@ -79,15 +75,6 @@ const (
 	ExcludedGroupAdmission = "admissionregistration.k8s.io"
 )
 
-var fluxServiceAccounts = []string{
-	"kustomize-controller",
-	"helm-controller",
-	"source-controller",
-	"notification-controller",
-	"image-reflector-controller",
-	"image-automation-controller",
-}
-
 // fluxReconcilerServiceAccounts are the impersonation service accounts used by
 // Flux in multi-tenant mode. Kustomizations reconcile tenant resources by
 // impersonating these SAs in the tenant namespace, so they are recognised as
@@ -121,6 +108,10 @@ var defaultSystemControllerServiceAccounts = []string{
 	"kube-system:endpointslicemirroring-controller",
 	"kube-system:ttl-after-finished-controller",
 	"kube-system:cronjob-controller",
+	// Pods of a gone or tainted node: without these a Flux-applied bare Pod
+	// outlives its node.
+	"kube-system:pod-garbage-collector",
+	"kube-system:node-controller",
 	// The apiserver's CRD finalizer (customresourcecleanup) deletes all
 	// instances of a deleted CRD as system:apiserver; without this, a
 	// Flux-pruned CRD wedges in Terminating.
@@ -130,39 +121,34 @@ var defaultSystemControllerServiceAccounts = []string{
 	"system:kube-controller-manager",
 }
 
-var excludedNamespaces = []string{
-	"kube-system",
-	"kube-public",
-	"kube-node-lease",
-	"flux-system",
-}
-
 var excludedGroups = []string{
 	ExcludedGroupAdmission,
 }
 
-// FluxServiceAccounts returns a copy of the Flux controller service account names.
-func FluxServiceAccounts() []string { return slices.Clone(fluxServiceAccounts) }
+// metadataSubresources are the sub-resources through which the API server
+// persists metadata written on the parent object of a built-in kind: it resets
+// the spec there and nothing else, so labels, annotations, ownerReferences and
+// finalizers can be rewritten without a request on the main resource. Custom
+// resources are not affected (their status strategy keeps the stored metadata)
+// and neither is scale.
+var metadataSubresources = []string{
+	"status",
+	"finalize",
+}
 
 // FluxReconcilerServiceAccounts returns a copy of the impersonation service
 // accounts used by Flux in multi-tenant mode.
 func FluxReconcilerServiceAccounts() []string { return slices.Clone(fluxReconcilerServiceAccounts) }
 
-// ExcludedNamespaces returns a copy of the namespaces excluded from drift prevention.
-func ExcludedNamespaces() []string { return slices.Clone(excludedNamespaces) }
-
 // BuildExcludedNamespaces returns the effective list of namespaces excluded
 // from webhook interception: the control-plane trio (kube-system, kube-public,
-// kube-node-lease), followed by webhookNamespace (when non-empty and not
-// already present), followed by any deduplicated extras in order. Keeping a
-// single shared implementation guarantees that the ValidatingWebhookConfiguration
+// kube-node-lease), followed by webhookNamespace, fluxNamespace and the extras,
+// in that order, skipping empty and already-present entries. Keeping a single
+// shared implementation guarantees that the ValidatingWebhookConfiguration
 // namespaceSelector and the in-handler filter always agree.
-func BuildExcludedNamespaces(webhookNamespace string, extras []string) []string {
+func BuildExcludedNamespaces(webhookNamespace, fluxNamespace string, extras []string) []string {
 	excluded := []string{"kube-system", "kube-public", "kube-node-lease"}
-	if webhookNamespace != "" && !slices.Contains(excluded, webhookNamespace) {
-		excluded = append(excluded, webhookNamespace)
-	}
-	for _, ns := range extras {
+	for _, ns := range append([]string{webhookNamespace, fluxNamespace}, extras...) {
 		if ns != "" && !slices.Contains(excluded, ns) {
 			excluded = append(excluded, ns)
 		}
@@ -172,6 +158,10 @@ func BuildExcludedNamespaces(webhookNamespace string, extras []string) []string 
 
 // ExcludedGroups returns a copy of the API groups excluded from the webhook rules.
 func ExcludedGroups() []string { return slices.Clone(excludedGroups) }
+
+// MetadataSubresources returns a copy of the sub-resources the webhook guards
+// because the parent object's metadata can be rewritten through them.
+func MetadataSubresources() []string { return slices.Clone(metadataSubresources) }
 
 // DefaultSystemControllerServiceAccounts returns a copy of the built-in
 // control-plane service accounts allowed to create Flux-labelled derived

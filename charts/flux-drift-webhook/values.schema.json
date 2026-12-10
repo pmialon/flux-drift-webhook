@@ -14,6 +14,12 @@
       "pattern": "^$|^([0-9]+(y|w|d|h|m|s|ms))+$",
       "description": "Prometheus duration (e.g. \"30s\", \"1m\") or empty for the default"
     },
+    "podCountOrPercent": {
+      "type": ["integer", "string", "null"],
+      "minimum": 0,
+      "pattern": "^([0-9]+|(100|[1-9]?[0-9])%)$",
+      "description": "Pod count, or percentage of the pods (e.g. \"50%\")"
+    },
     "freeformObject": { "type": "object" }
   },
   "properties": {
@@ -55,7 +61,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "type": { "type": "string" },
+        "type": { "type": "string", "enum": ["ClusterIP"] },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "name": { "type": "string" }
       }
@@ -121,8 +127,8 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
-        "minAvailable": { "type": ["integer", "string", "null"] },
-        "maxUnavailable": { "type": ["integer", "string", "null"] }
+        "minAvailable": { "$ref": "#/definitions/podCountOrPercent" },
+        "maxUnavailable": { "$ref": "#/definitions/podCountOrPercent" }
       }
     },
     "webhook": {
@@ -143,6 +149,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
+        "webhookFrom": { "type": "array", "items": { "$ref": "#/definitions/freeformObject" } },
         "metricsFrom": { "type": "array", "items": { "$ref": "#/definitions/freeformObject" } },
         "egress": {
           "type": "object",
@@ -169,6 +176,7 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
+        "job": { "type": "string" },
         "additionalLabels": { "$ref": "#/definitions/freeformObject" }
       }
     },

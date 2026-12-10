@@ -28,24 +28,19 @@ func TestServiceAccountAndGroupAccessors(t *testing.T) {
 		mustHave []string
 	}{
 		{
-			name:     "FluxServiceAccounts",
-			fn:       FluxServiceAccounts,
-			mustHave: []string{"kustomize-controller", "helm-controller"},
-		},
-		{
 			name:     "FluxReconcilerServiceAccounts",
 			fn:       FluxReconcilerServiceAccounts,
 			mustHave: []string{"flux-reconciler"},
 		},
 		{
-			name:     "ExcludedNamespaces",
-			fn:       ExcludedNamespaces,
-			mustHave: []string{"kube-system", "kube-public", "kube-node-lease", "flux-system"},
-		},
-		{
 			name:     "ExcludedGroups",
 			fn:       ExcludedGroups,
 			mustHave: []string{ExcludedGroupAdmission},
+		},
+		{
+			name:     "MetadataSubresources",
+			fn:       MetadataSubresources,
+			mustHave: []string{"status", "finalize"},
 		},
 		{
 			name:     "DefaultSystemControllerServiceAccounts",
@@ -81,6 +76,7 @@ func TestBuildExcludedNamespaces(t *testing.T) {
 	tests := []struct {
 		name             string
 		webhookNamespace string
+		fluxNamespace    string
 		extras           []string
 		want             []string
 	}{
@@ -88,6 +84,20 @@ func TestBuildExcludedNamespaces(t *testing.T) {
 			name:             "default flux-system appended after control-plane trio",
 			webhookNamespace: "flux-system",
 			want:             []string{"kube-system", "kube-public", "kube-node-lease", "flux-system"},
+		},
+		{
+			name:             "webhook and flux namespace identical, listed once",
+			webhookNamespace: "flux-system",
+			fluxNamespace:    "flux-system",
+			extras:           []string{"ci"},
+			want:             []string{"kube-system", "kube-public", "kube-node-lease", "flux-system", "ci"},
+		},
+		{
+			name:             "distinct flux namespace follows the webhook namespace, before the extras",
+			webhookNamespace: "flux-drift-webhook-system",
+			fluxNamespace:    "flux-system",
+			extras:           []string{"ci", "flux-system"},
+			want:             []string{"kube-system", "kube-public", "kube-node-lease", "flux-drift-webhook-system", "flux-system", "ci"},
 		},
 		{
 			name:             "custom webhook namespace appended",
@@ -114,9 +124,10 @@ func TestBuildExcludedNamespaces(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := BuildExcludedNamespaces(tt.webhookNamespace, tt.extras)
+			got := BuildExcludedNamespaces(tt.webhookNamespace, tt.fluxNamespace, tt.extras)
 			if !slices.Equal(got, tt.want) {
-				t.Errorf("BuildExcludedNamespaces(%q, %v) = %v, want %v", tt.webhookNamespace, tt.extras, got, tt.want)
+				t.Errorf("BuildExcludedNamespaces(%q, %q, %v) = %v, want %v",
+					tt.webhookNamespace, tt.fluxNamespace, tt.extras, got, tt.want)
 			}
 		})
 	}

@@ -1,0 +1,4 @@
+# SC2329 ("this function is never invoked") does not follow `trap`: in a script
+# that ends in an explicit `exit` it reports the EXIT-trap cleanup handlers of
+# the e2e suites, which do run.
+disable=SC2329

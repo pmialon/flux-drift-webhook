@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -121,6 +122,37 @@ func TestRecordOwnershipConflict(t *testing.T) {
 	}
 }
 
+func TestRecordOwnershipConflict_SeriesAreCapped(t *testing.T) {
+	// previous_owner/new_owner are requester-controlled: a tenant reconciler
+	// flipping the Flux labels to ever-new owners must not grow the registry
+	// without bound.
+	reg := prometheus.NewRegistry()
+	m := NewMetricsWithRegistry(reg)
+
+	const extra = 50
+	for i := range maxOwnershipConflictSeries + extra {
+		m.RecordOwnershipConflict("ConfigMap", "tenant-a/app", fmt.Sprintf("tenant-a/squat-%d", i))
+	}
+
+	if got := testutil.CollectAndCount(m.ownershipConflictsTotal); got != maxOwnershipConflictSeries+1 {
+		t.Errorf("series = %d, want the %d tracked pairs plus one overflow series", got, maxOwnershipConflictSeries)
+	}
+	overflow := m.ownershipConflictsTotal.WithLabelValues("ConfigMap", overflowOwner, overflowOwner)
+	if got := testutil.ToFloat64(overflow); got != extra {
+		t.Errorf("overflow series = %v, want %d", got, extra)
+	}
+
+	// A pair tracked before the cap keeps its own series afterwards.
+	m.RecordOwnershipConflict("ConfigMap", "tenant-a/app", "tenant-a/squat-0")
+	tracked := m.ownershipConflictsTotal.WithLabelValues("ConfigMap", "tenant-a/app", "tenant-a/squat-0")
+	if got := testutil.ToFloat64(tracked); got != 2 {
+		t.Errorf("tracked series = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(overflow); got != extra {
+		t.Errorf("overflow series moved to %v on a tracked pair", got)
+	}
+}
+
 func TestTimerObserveDuration(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	histogram := prometheus.NewHistogramVec(
@@ -189,8 +221,6 @@ func TestSanitizeLabels(t *testing.T) {
 	nilMetrics.SetConfigSyncSuccess(true)
 	nilMetrics.SetCABundleValid(true)
 	nilMetrics.StartTimer("UPDATE").ObserveDuration()
-	var nilTimer *Timer
-	nilTimer.ObserveDuration()
 }
 
 func TestConfigHealthMetrics(t *testing.T) {

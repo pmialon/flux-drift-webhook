@@ -1,0 +1,167 @@
+name: release-dry-run
+
+# release.yaml only runs on a tag, so without this workflow the release path
+# is executed for the first time by the release itself — after Dependabot
+# bumped its actions on pull requests that went green without ever running
+# them. This rehearses it: the same hack/release/ scripts, in the same order,
+# against a registry that lives and dies with the job.
+#
+# It holds no signing identity and no write permission, so the steps that need
+# one are not rehearsed: keyless signing, the SLSA provenance generator, the
+# GitHub release (GoReleaser runs in snapshot mode) and anything specific to
+# ghcr.io. The verification gate is therefore only exercised for what it must
+# refuse.
+#
+# Run it by hand on the commit about to be tagged:
+#   gh workflow run release-dry-run.yaml --ref main
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yaml"
+      - ".github/workflows/release-dry-run.yaml"
+      - ".goreleaser.yaml"
+      - ".dockerignore"
+      - "Dockerfile"
+      - "hack/release/**"
+      - "charts/flux-drift-webhook/**"
+      - "deploy/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-dry-run-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      # registry:2.8.3
+      registry:
+        image: registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    env:
+      REGISTRY: localhost:5000
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # network=host: BuildKit runs in a container and must reach the registry
+      # on the runner's loopback.
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Install crane, GoReleaser and slsa-verifier
+        run: hack/release/install-tools.sh crane goreleaser slsa-verifier
+
+      # --- preflight ---
+      # There is no tag to release: rehearse the version the chart carries.
+      - name: Preflight
+        run: |
+          tag="v$(awk '/^version:/ {print $2; exit}' charts/flux-drift-webhook/Chart.yaml)"
+          hack/release/preflight.sh "${tag}"
+          echo "TAG=${tag}" >> "${GITHUB_ENV}"
+          goreleaser check
+          hack/release/promote.sh unpublished "${tag}"
+
+      # --- build ---
+      - name: Build the image and push it by digest
+        run: |
+          digest="$(hack/release/build-image.sh "${TAG}")"
+          echo "IMAGE_DIGEST=${digest}" >> "${GITHUB_ENV}"
+      - name: Smoke-test the pushed image
+        run: hack/release/smoke-test.sh "${TAG}" "${IMAGE_DIGEST}"
+      - name: Package the chart and push it by digest
+        run: |
+          digest="$(hack/release/push-chart.sh "${TAG}")"
+          echo "CHART_DIGEST=${digest}" >> "${GITHUB_ENV}"
+      - name: Assert that nothing is tagged yet
+        run: hack/release/promote.sh unpublished "${TAG}"
+
+      # --- verify ---
+      # Nothing is signed here, so the gate has exactly one right answer.
+      - name: Assert the gate refuses unsigned artefacts
+        run: |
+          for check in image provenance chart; do
+            if hack/release/verify-release.sh "${TAG}" "${check}"; then
+              echo "::error::verify-release.sh accepted an unsigned artefact (${check})"
+              exit 1
+            fi
+          done
+          hack/release/promote.sh check "${TAG}"
+
+      # --- draft ---
+      - name: Render the install manifest and the release notes footer
+        run: |
+          hack/release/render-manifest.sh "${TAG}" "${IMAGE_DIGEST}"
+          hack/release/release-notes.sh "${TAG}"
+      # Snapshot mode writes no release notes: --release-footer is only checked
+      # to be a flag this GoReleaser accepts. The footer itself is uploaded
+      # below, for review.
+      - name: GoReleaser (snapshot)
+        run: |
+          goreleaser release --snapshot --clean --skip=publish,sign --release-footer output/release-footer.md
+          # The signed checksums are what makes the manifest verifiable.
+          manifest="flux-drift-webhook.deployment.yaml"
+          grep "  ${manifest}\$" dist/*_checksums.txt | (cd output && sha256sum -c -)
+
+      # --- publish ---
+      - name: Tag the digests, twice
+        run: |
+          hack/release/promote.sh apply "${TAG}"
+          hack/release/promote.sh apply "${TAG}"
+          hack/release/verify-release.sh "${TAG}" tags
+
+      # Building twice is also what a mistaken "Re-run all jobs" does. The
+      # platform image must come out identical (the published digests can be
+      # reproduced from the tag); the index must not be promotable, since it
+      # is not the one that was verified.
+      - name: Rebuild, and assert the image is reproducible and the tags immutable
+        run: |
+          source hack/release/lib.sh
+          rebuilt="$(PLATFORMS=linux/amd64 hack/release/build-image.sh "${TAG}" --no-cache)"
+          first="$(hack/release/image-platforms.sh "${IMAGE}@${IMAGE_DIGEST}" | grep '^linux/amd64 ')"
+          second="$(hack/release/image-platforms.sh "${IMAGE}@${rebuilt}")"
+          if [[ "${first}" != "${second}" ]]; then
+            echo "::error::the image is not reproducible: '${first}' then '${second}'"
+            exit 1
+          fi
+          if hack/release/promote.sh unpublished "${TAG}"; then
+            echo "::error::promote.sh does not see that ${TAG} is published"
+            exit 1
+          fi
+          if IMAGE_DIGEST="${rebuilt}" hack/release/promote.sh apply "${TAG}"; then
+            echo "::error::promote.sh moved ${TAG} to another digest"
+            exit 1
+          fi
+          hack/release/verify-release.sh "${TAG}" tags
+
+      - name: Upload what would have been released
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: |
+            dist/
+            output/
+          if-no-files-found: error
+          retention-days: 7

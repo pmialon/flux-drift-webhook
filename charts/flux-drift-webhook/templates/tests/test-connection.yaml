@@ -4,8 +4,17 @@ kind: Pod
 metadata:
   name: {{ include "flux-drift-webhook.fullname" . }}-test-connection
   namespace: {{ .Release.Namespace }}
+  # Not the common labels: they include the selector label of the webhook
+  # pods, which would make this Pod an endpoint of the webhook Service (with
+  # nothing listening on the target port), a subject of the NetworkPolicy
+  # (whose egress rules, when enabled, cut the probe off from DNS and from the
+  # Service) and a member of the PodDisruptionBudget.
   labels:
-    {{- include "flux-drift-webhook.labels" . | nindent 4 }}
+    helm.sh/chart: {{ include "flux-drift-webhook.chart" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: test
+    app.kubernetes.io/part-of: flux
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded

@@ -44,6 +44,7 @@ const (
 	ReasonDeniedManagedFieldsError     = "denied_managed_fields_error"
 	ReasonDeniedManagedFieldsTampered  = "denied_managed_fields_tampered"
 	ReasonDeniedBypassAnnotationAdded  = "denied_bypass_annotation_added"
+	ReasonDeniedOwnerReferenceAdded    = "denied_owner_reference_added"
 	ReasonDeniedCreateFluxLabels       = "denied_create_flux_labels"
 	ReasonDeniedCreateInventoryUnavail = "denied_create_inventory_unavailable"
 	ReasonDeniedDeleteFluxManaged      = "denied_delete_flux_managed"
@@ -76,6 +77,7 @@ var AllDecisionReasons = []string{
 	ReasonDeniedManagedFieldsError,
 	ReasonDeniedManagedFieldsTampered,
 	ReasonDeniedBypassAnnotationAdded,
+	ReasonDeniedOwnerReferenceAdded,
 	ReasonDeniedCreateFluxLabels,
 	ReasonDeniedCreateInventoryUnavail,
 	ReasonDeniedDeleteFluxManaged,

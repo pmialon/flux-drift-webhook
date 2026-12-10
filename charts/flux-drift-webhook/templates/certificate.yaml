@@ -7,7 +7,21 @@
 {{- if and (eq $alg "RSA") (lt $size 2048) -}}
 {{- fail (printf "certManager.certificate.privateKey.size=%d is too small for RSA (must be >= 2048)" $size) -}}
 {{- end -}}
+{{- $fullname := include "flux-drift-webhook.fullname" . -}}
 {{- if .Values.certManager.issuer.create }}
+# Two tiers, so that renewing the serving certificate never changes what the
+# API server trusts. cainjector copies ca.crt of the serving Secret into the
+# caBundle of the ValidatingWebhookConfiguration, and a serving certificate
+# issued by a self-signed issuer is its own ca.crt: each renewal is a new trust
+# anchor. cainjector before cert-manager 1.19 swaps it in at once, while each
+# pod keeps serving the previous certificate until the kubelet refreshes its
+# Secret volume. In between, every admission call fails TLS verification and
+# failurePolicy Ignore lets the request through unchecked. (From 1.19 on it
+# keeps the previous anchor next to the new one.) Issued by a CA, ca.crt is the
+# CA certificate, which renewals of the serving certificate leave untouched.
+#
+# The self-signed issuer only bootstraps the CA. certManager.issuer.kind
+# applies to it alone.
 apiVersion: cert-manager.io/v1
 kind: {{ .Values.certManager.issuer.kind }}
 metadata:
@@ -20,7 +34,46 @@ metadata:
 spec:
   selfSigned: {}
 ---
+# The trust anchor. Ten years, renewed by cert-manager after two thirds of
+# that: the serving certificate then picks the new CA up at its own next
+# renewal, and that one renewal changes the trust anchor as described above.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "flux-drift-webhook.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  # A common name holds 64 characters at most, a release name up to 63.
+  commonName: {{ $fullname | trunc 61 | trimSuffix "-" }}-ca
+  secretName: {{ $fullname }}-ca
+  duration: 87600h
+  issuerRef:
+    name: {{ include "flux-drift-webhook.issuerName" . }}
+    kind: {{ .Values.certManager.issuer.kind }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+---
+# Always a namespaced Issuer, next to the CA Secret it reads: a CA
+# ClusterIssuer would look for that Secret in cert-manager's cluster-resource
+# namespace instead.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-ca-issuer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "flux-drift-webhook.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $fullname }}-ca
+---
 {{- end }}
+# The serving certificate. cert-manager.io/inject-ca-from on the
+# ValidatingWebhookConfiguration names this Certificate.
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -40,8 +93,13 @@ spec:
     - {{ include "flux-drift-webhook.serviceName" . }}.{{ .Release.Namespace }}.svc
     - {{ include "flux-drift-webhook.serviceName" . }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef:
+    {{- if .Values.certManager.issuer.create }}
+    name: {{ $fullname }}-ca-issuer
+    kind: Issuer
+    {{- else }}
     name: {{ include "flux-drift-webhook.issuerName" . }}
     kind: {{ .Values.certManager.issuer.kind }}
+    {{- end }}
   privateKey:
     algorithm: {{ $alg }}
     {{- if ne $alg "Ed25519" }}

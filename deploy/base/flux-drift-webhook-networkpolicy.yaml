@@ -9,7 +9,16 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Allow API server to reach webhook port (admission requests)
+    # Allow API server to reach webhook port (admission requests). Open to
+    # every peer: what the API server looks like to a NetworkPolicy depends on
+    # the platform and the CNI, so no list can be right everywhere, and a wrong
+    # one makes every admission call fail (fail-open under failurePolicy
+    # Ignore). The endpoint is unauthenticated; to close it to the workloads of
+    # the cluster, patch the peers of your control plane in from an overlay,
+    # e.g. for an API server on the host network of its nodes:
+    #   from:
+    #     - ipBlock:
+    #         cidr: 10.0.0.10/32   # one per control-plane node
     - ports:
         - port: 9443
           protocol: TCP

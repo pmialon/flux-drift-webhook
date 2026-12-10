@@ -1,3 +1,15 @@
+# Two tiers, so that renewing the serving certificate never changes what the
+# API server trusts. cainjector copies ca.crt of the serving Secret into the
+# caBundle of the ValidatingWebhookConfiguration, and a serving certificate
+# issued by a self-signed issuer is its own ca.crt: each renewal is a new trust
+# anchor. cainjector before cert-manager 1.19 swaps it in at once, while each
+# pod keeps serving the previous certificate until the kubelet refreshes its
+# Secret volume. In between, every admission call fails TLS verification and
+# failurePolicy Ignore lets the request through unchecked. (From 1.19 on it
+# keeps the previous anchor next to the new one.) Issued by a CA, ca.crt is the
+# CA certificate, which renewals of the serving certificate leave untouched.
+#
+# The self-signed issuer only bootstraps the CA.
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -5,6 +17,35 @@ metadata:
 spec:
   selfSigned: {}
 ---
+# The trust anchor. Ten years, renewed by cert-manager after two thirds of
+# that: the serving certificate then picks the new CA up at its own next
+# renewal, and that one renewal changes the trust anchor as described above.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: flux-drift-webhook-ca
+spec:
+  isCA: true
+  commonName: flux-drift-webhook-ca
+  secretName: flux-drift-webhook-ca
+  duration: 87600h
+  issuerRef:
+    name: flux-drift-webhook-issuer
+    kind: Issuer
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: flux-drift-webhook-ca-issuer
+spec:
+  ca:
+    secretName: flux-drift-webhook-ca
+---
+# The serving certificate. cert-manager.io/inject-ca-from on the
+# ValidatingWebhookConfiguration names this Certificate.
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -15,7 +56,7 @@ spec:
     - flux-drift-webhook.flux-system.svc
     - flux-drift-webhook.flux-system.svc.cluster.local
   issuerRef:
-    name: flux-drift-webhook-issuer
+    name: flux-drift-webhook-ca-issuer
     kind: Issuer
   privateKey:
     algorithm: ECDSA

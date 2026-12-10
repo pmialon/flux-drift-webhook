@@ -20,7 +20,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/pmialon/flux-drift-webhook/internal/config"
 	authenticationv1 "k8s.io/api/authentication/v1"
 )
 
@@ -44,17 +43,6 @@ func ParseServiceAccount(userInfo authenticationv1.UserInfo) (namespace, name st
 	return parts[2], parts[3], true
 }
 
-// IsFluxController reports whether the request comes from a core Flux controller
-// running in the Flux namespace (no impersonation).
-func IsFluxController(userInfo authenticationv1.UserInfo, fluxNamespace string) bool {
-	ns, name, ok := ParseServiceAccount(userInfo)
-	if !ok {
-		return false
-	}
-
-	return ns == fluxNamespace && slices.Contains(config.FluxServiceAccounts(), name)
-}
-
 // IsOwningFluxController reports whether the request comes from the specific
 // core Flux controller responsible for managedBy running in fluxNamespace:
 // kustomize-controller for Kustomization-owned objects and helm-controller for
@@ -63,18 +51,22 @@ func IsFluxController(userInfo authenticationv1.UserInfo, fluxNamespace string) 
 // not match.
 func IsOwningFluxController(userInfo authenticationv1.UserInfo, fluxNamespace, managedBy string) bool {
 	ns, name, ok := ParseServiceAccount(userInfo)
-	if !ok || ns != fluxNamespace {
-		return false
-	}
+	kind, known := ownerKind(managedBy)
+	return ok && known && ns == fluxNamespace && name == kind.controller
+}
 
-	switch managedBy {
-	case ManagedByKustomization:
-		return name == FluxKustomizeManager
-	case ManagedByHelmRelease:
-		return name == FluxHelmManager
-	default:
-		return false
+// ownFluxFieldManager returns the field manager userInfo applies under when it
+// is one of the Flux reconcilers running in fluxNamespace, and "" for anyone
+// else. A reconciler writing under its own name is not spoofing it:
+// helm-controller records the finalizer it puts on a HelmRelease under
+// "helm-controller", whoever applied that HelmRelease.
+func ownFluxFieldManager(userInfo authenticationv1.UserInfo, fluxNamespace string) string {
+	for _, kind := range fluxOwnerKinds {
+		if IsOwningFluxController(userInfo, fluxNamespace, kind.managedBy) {
+			return kind.controller
+		}
 	}
+	return ""
 }
 
 // IsSystemController reports whether userInfo is a recognised Kubernetes

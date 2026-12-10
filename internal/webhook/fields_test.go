@@ -17,6 +17,7 @@ limitations under the License.
 package webhook
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,6 +30,7 @@ func TestFluxManagedFields(t *testing.T) {
 	tests := []struct {
 		name          string
 		managedFields []metav1.ManagedFieldsEntry
+		helmRelease   bool
 		wantEmpty     bool
 		wantErr       bool
 	}{
@@ -95,7 +97,53 @@ func TestFluxManagedFields(t *testing.T) {
 					FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
 				},
 			},
+			helmRelease: true,
+			wantEmpty:   false,
+		},
+		{
+			// The finalizer helm-controller puts on a HelmRelease that a
+			// Kustomization applied: its own bookkeeping, not an install.
+			name: "Update operation of helm-controller on an object of no Helm release",
+			managedFields: []metav1.ManagedFieldsEntry{
+				{
+					Manager:   "helm-controller",
+					Operation: metav1.ManagedFieldsOperationUpdate,
+					FieldsV1:  metav1.NewFieldsV1(`{"f:metadata":{"f:finalizers":{".":{},"v:\"finalizers.fluxcd.io\"":{}}}}`),
+				},
+			},
+			wantEmpty: true,
+		},
+		{
+			name: "Apply operation of helm-controller counts on any object",
+			managedFields: []metav1.ManagedFieldsEntry{
+				{
+					Manager:   "helm-controller",
+					Operation: metav1.ManagedFieldsOperationApply,
+					FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+				},
+			},
 			wantEmpty: false,
+		},
+		{
+			// Neither reconciler applies through a sub-resource: such an entry
+			// is a status write, or a forgery nothing forwarded to the webhook.
+			name: "entries written through a sub-resource",
+			managedFields: []metav1.ManagedFieldsEntry{
+				{
+					Manager:     "kustomize-controller",
+					Operation:   metav1.ManagedFieldsOperationApply,
+					Subresource: "status",
+					FieldsV1:    metav1.NewFieldsV1(`{"f:status":{"f:loadBalancer":{}}}`),
+				},
+				{
+					Manager:     "helm-controller",
+					Operation:   metav1.ManagedFieldsOperationUpdate,
+					Subresource: "status",
+					FieldsV1:    metav1.NewFieldsV1(`{"f:status":{"f:observedGeneration":{}}}`),
+				},
+			},
+			helmRelease: true,
+			wantEmpty:   true,
 		},
 		{
 			name: "malformed FieldsV1 returns error",
@@ -149,7 +197,7 @@ func TestFluxManagedFields(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := FluxManagedFields(tt.managedFields)
+			got, err := FluxManagedFields(tt.managedFields, tt.helmRelease)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("FluxManagedFields() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -315,7 +363,7 @@ func TestComputeFieldDiff_MaxDepthFailClosed(t *testing.T) {
 	}
 }
 
-func TestHasFluxManagedFieldConflict(t *testing.T) {
+func TestGetConflictingFields(t *testing.T) {
 	createFieldSet := func(paths ...string) *fieldpath.Set {
 		set := fieldpath.NewSet()
 		for _, p := range paths {
@@ -359,8 +407,8 @@ func TestHasFluxManagedFieldConflict(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := HasFluxManagedFieldConflict(tt.modifiedFields, tt.fluxFields); got != tt.wantConflict {
-				t.Errorf("HasFluxManagedFieldConflict() = %v, want %v", got, tt.wantConflict)
+			if got := !GetConflictingFields(tt.modifiedFields, tt.fluxFields).Empty(); got != tt.wantConflict {
+				t.Errorf("GetConflictingFields() conflict = %v, want %v", got, tt.wantConflict)
 			}
 		})
 	}
@@ -512,24 +560,38 @@ func TestWaiveIgnoredConflicts(t *testing.T) {
 	})
 }
 
-func TestHasFluxApplyManager(t *testing.T) {
-	if HasFluxApplyManager(nil) {
-		t.Error("expected false for nil managedFields")
+func TestHasFluxManagerEntry(t *testing.T) {
+	entry := func(manager string, op metav1.ManagedFieldsOperationType, subresource string) []metav1.ManagedFieldsEntry {
+		return []metav1.ManagedFieldsEntry{
+			{Manager: "kubectl", Operation: metav1.ManagedFieldsOperationApply},
+			{Manager: manager, Operation: op, Subresource: subresource},
+		}
 	}
-	if HasFluxApplyManager([]metav1.ManagedFieldsEntry{
-		{Manager: "kustomize-controller", Operation: metav1.ManagedFieldsOperationUpdate},
-		{Manager: "kubectl", Operation: metav1.ManagedFieldsOperationApply},
-	}) {
-		t.Error("expected false when no Flux Apply entry exists")
+	tests := []struct {
+		name    string
+		entries []metav1.ManagedFieldsEntry
+		want    bool
+	}{
+		{"nil", nil, false},
+		{"kustomize-controller Apply", entry("kustomize-controller", metav1.ManagedFieldsOperationApply, ""), true},
+		{"kustomize-controller Update", entry("kustomize-controller", metav1.ManagedFieldsOperationUpdate, ""), false},
+		{"helm-controller Apply", entry("helm-controller", metav1.ManagedFieldsOperationApply, ""), true},
+		{"helm-controller Update", entry("helm-controller", metav1.ManagedFieldsOperationUpdate, ""), true},
+		{"versioned manager name", entry("kustomize-controller/v1.10.2", metav1.ManagedFieldsOperationApply, ""), true},
+		{"look-alike manager name", entry("kustomize-controller-2", metav1.ManagedFieldsOperationApply, ""), false},
+		{"kustomize-controller Apply through status", entry("kustomize-controller", metav1.ManagedFieldsOperationApply, "status"), false},
+		{"helm-controller Update through status", entry("helm-controller", metav1.ManagedFieldsOperationUpdate, "status"), false},
 	}
-	if !HasFluxApplyManager([]metav1.ManagedFieldsEntry{
-		{Manager: "kustomize-controller", Operation: metav1.ManagedFieldsOperationApply},
-	}) {
-		t.Error("expected true for kustomize-controller Apply entry")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := HasFluxManagerEntry(tt.entries); got != tt.want {
+				t.Errorf("HasFluxManagerEntry() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
-func TestCheckFluxManagedFieldsTampering(t *testing.T) {
+func TestCompareFluxManagedFields(t *testing.T) {
 	oldMF := []metav1.ManagedFieldsEntry{{
 		Manager:   "kustomize-controller",
 		Operation: metav1.ManagedFieldsOperationApply,
@@ -542,9 +604,9 @@ func TestCheckFluxManagedFieldsTampering(t *testing.T) {
 			Operation: metav1.ManagedFieldsOperationApply,
 			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
 		}}
-		added, spoofed, err := CheckFluxManagedFieldsTampering(oldMF, newMF)
-		if err != nil || spoofed != "" || !added.Empty() {
-			t.Fatalf("got (%v, %q, %v), want empty/no-error", added, spoofed, err)
+		c, err := CompareFluxManagedFields(oldMF, newMF, true, "")
+		if err != nil || c.SpoofedManager != "" || !c.Added.Empty() {
+			t.Fatalf("got (%v, %q, %v), want empty/no-error", c.Added, c.SpoofedManager, err)
 		}
 	})
 
@@ -554,12 +616,12 @@ func TestCheckFluxManagedFieldsTampering(t *testing.T) {
 			Operation: metav1.ManagedFieldsOperationApply,
 			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
 		}}
-		_, spoofed, err := CheckFluxManagedFieldsTampering(oldMF, newMF)
+		c, err := CompareFluxManagedFields(oldMF, newMF, true, "")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if spoofed != "helm-controller" {
-			t.Errorf("spoofed = %q, want helm-controller", spoofed)
+		if c.SpoofedManager != "helm-controller" {
+			t.Errorf("SpoofedManager = %q, want helm-controller", c.SpoofedManager)
 		}
 	})
 
@@ -569,11 +631,11 @@ func TestCheckFluxManagedFieldsTampering(t *testing.T) {
 			Operation: metav1.ManagedFieldsOperationApply,
 			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{},"f:paused":{}}}`),
 		}}
-		added, spoofed, err := CheckFluxManagedFieldsTampering(oldMF, newMF)
-		if err != nil || spoofed != "" {
-			t.Fatalf("unexpected (%q, %v)", spoofed, err)
+		c, err := CompareFluxManagedFields(oldMF, newMF, true, "")
+		if err != nil || c.SpoofedManager != "" {
+			t.Fatalf("unexpected (%q, %v)", c.SpoofedManager, err)
 		}
-		if added.Empty() {
+		if c.Added.Empty() {
 			t.Error("expected added fields to be non-empty")
 		}
 	})
@@ -584,8 +646,127 @@ func TestCheckFluxManagedFieldsTampering(t *testing.T) {
 			Operation: metav1.ManagedFieldsOperationApply,
 			FieldsV1:  metav1.NewFieldsV1(`{"f:spec":"not-a-map"}`),
 		}}
-		if _, _, err := CheckFluxManagedFieldsTampering(oldMF, badMF); err == nil {
+		if _, err := CompareFluxManagedFields(oldMF, badMF, true, ""); err == nil {
 			t.Error("expected error on malformed FieldsV1")
+		}
+		if _, err := CompareFluxManagedFields(badMF, oldMF, true, ""); err == nil {
+			t.Error("expected error on malformed FieldsV1 in the old object")
+		}
+	})
+
+	// The handler takes the protected set and the released fields from Old and
+	// New: each must be exactly what FluxManagedFields returns for that object,
+	// whatever mix of managers and operations the entries carry.
+	t.Run("Old and New are the Flux-managed sets of each object", func(t *testing.T) {
+		entry := func(manager string, op metav1.ManagedFieldsOperationType, fields string) metav1.ManagedFieldsEntry {
+			return metav1.ManagedFieldsEntry{Manager: manager, Operation: op, FieldsV1: metav1.NewFieldsV1(fields)}
+		}
+		before := []metav1.ManagedFieldsEntry{
+			entry("kustomize-controller", metav1.ManagedFieldsOperationApply, `{"f:spec":{"f:replicas":{},"f:template":{}}}`),
+			entry("helm-controller", metav1.ManagedFieldsOperationUpdate, `{"f:data":{}}`),
+			entry("helm-controller", metav1.ManagedFieldsOperationApply, `{"f:metadata":{"f:labels":{}}}`),
+			entry("kubectl", metav1.ManagedFieldsOperationUpdate, `{"f:spec":{"f:paused":{}}}`),
+			{Manager: "kustomize-controller", Operation: metav1.ManagedFieldsOperationApply},
+		}
+		after := []metav1.ManagedFieldsEntry{
+			entry("helm-controller", metav1.ManagedFieldsOperationApply, `{"f:metadata":{"f:labels":{}}}`),
+			entry("kustomize-controller", metav1.ManagedFieldsOperationApply, `{"f:spec":{"f:template":{}}}`),
+			entry("kube-controller-manager", metav1.ManagedFieldsOperationUpdate, `{"f:status":{}}`),
+		}
+		for _, helmRelease := range []bool{true, false} {
+			c, err := CompareFluxManagedFields(before, after, helmRelease, "")
+			if err != nil || c.SpoofedManager != "" || !c.Added.Empty() {
+				t.Fatalf("got (%v, %q, %v), want no tampering", c.Added, c.SpoofedManager, err)
+			}
+			for name, tc := range map[string]struct {
+				got     *fieldpath.Set
+				entries []metav1.ManagedFieldsEntry
+			}{"Old": {c.Old, before}, "New": {c.New, after}} {
+				want, err := FluxManagedFields(tc.entries, helmRelease)
+				if err != nil {
+					t.Fatalf("FluxManagedFields(%s) error = %v", name, err)
+				}
+				if !tc.got.Equals(want) {
+					t.Errorf("helmRelease=%v: %s = %v, want %v", helmRelease, name, tc.got, want)
+				}
+			}
+			if released := c.Old.Difference(c.New); released.Empty() {
+				t.Error("expected spec.replicas to be released between Old and New")
+			}
+		}
+	})
+}
+
+// Entries recorded under a Flux manager name that are not what Flux applied:
+// helm-controller's own bookkeeping, and writes through a sub-resource.
+func TestCompareFluxManagedFields_EntriesThatAreNotAnApply(t *testing.T) {
+	oldMF := []metav1.ManagedFieldsEntry{{
+		Manager:   "kustomize-controller",
+		Operation: metav1.ManagedFieldsOperationApply,
+		FieldsV1:  metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+	}}
+
+	// What helm-controller writes on a HelmRelease that a Kustomization applied.
+	helmFinalizer := metav1.ManagedFieldsEntry{
+		Manager:   "helm-controller",
+		Operation: metav1.ManagedFieldsOperationUpdate,
+		FieldsV1:  metav1.NewFieldsV1(`{"f:metadata":{"f:finalizers":{".":{},"v:\"finalizers.fluxcd.io\"":{}}}}`),
+	}
+
+	t.Run("helm-controller Update entry on an object of no Helm release", func(t *testing.T) {
+		withFinalizer := append(slices.Clone(oldMF), helmFinalizer)
+
+		// Not what Flux applied, but still an entry under a Flux manager name:
+		// forged by anyone else, it would count once the object changed hands.
+		c, err := CompareFluxManagedFields(oldMF, withFinalizer, false, "")
+		if err != nil || c.SpoofedManager != "helm-controller" {
+			t.Fatalf("got (%q, %v), want the entry reported as spoofed", c.SpoofedManager, err)
+		}
+
+		// Written by helm-controller itself, it is no forgery, and it protects
+		// nothing: Old and New are what kustomize-controller applied.
+		c, err = CompareFluxManagedFields(oldMF, withFinalizer, false, "helm-controller")
+		if err != nil || c.SpoofedManager != "" || !c.Added.Empty() {
+			t.Fatalf("got (%v, %q, %v), want no tampering", c.Added, c.SpoofedManager, err)
+		}
+		applied, _ := FluxManagedFields(oldMF, false)
+		if !c.Old.Equals(applied) || !c.New.Equals(applied) {
+			t.Errorf("Old = %v, New = %v, want both %v", c.Old, c.New, applied)
+		}
+
+		// Another reconciler's name excuses nothing.
+		c, err = CompareFluxManagedFields(oldMF, withFinalizer, false, "kustomize-controller")
+		if err != nil || c.SpoofedManager != "helm-controller" {
+			t.Fatalf("got (%q, %v), want the entry reported as spoofed", c.SpoofedManager, err)
+		}
+	})
+
+	t.Run("an entry growing under the requester's own manager is not tampering", func(t *testing.T) {
+		grown := helmFinalizer
+		grown.FieldsV1 = metav1.NewFieldsV1(`{"f:metadata":{"f:finalizers":{".":{},"v:\"finalizers.fluxcd.io\"":{}},"f:annotations":{"f:x":{}}}}`)
+		before := append(slices.Clone(oldMF), helmFinalizer)
+		after := append(slices.Clone(oldMF), grown)
+
+		c, err := CompareFluxManagedFields(before, after, false, "")
+		if err != nil || c.Added.Empty() {
+			t.Fatalf("got (%v, %v), want the growth reported", c.Added, err)
+		}
+		c, err = CompareFluxManagedFields(before, after, false, "helm-controller")
+		if err != nil || c.SpoofedManager != "" || !c.Added.Empty() {
+			t.Fatalf("got (%v, %q, %v), want no tampering", c.Added, c.SpoofedManager, err)
+		}
+	})
+
+	t.Run("an entry written through a sub-resource is nobody's apply", func(t *testing.T) {
+		forged := metav1.ManagedFieldsEntry{
+			Manager:     "kustomize-controller/forged",
+			Operation:   metav1.ManagedFieldsOperationApply,
+			Subresource: "status",
+			FieldsV1:    metav1.NewFieldsV1(`{"f:status":{"f:phase":{}}}`),
+		}
+		c, err := CompareFluxManagedFields(oldMF, append(slices.Clone(oldMF), forged), true, "")
+		if err != nil || c.SpoofedManager != "" || !c.Added.Empty() || !c.New.Equals(c.Old) {
+			t.Fatalf("got (%v, %q, %v), want the entry ignored", c.Added, c.SpoofedManager, err)
 		}
 	})
 }

@@ -17,9 +17,16 @@ spec:
     {{- end }}
   ingress:
     # Allow the API server to reach the webhook port (admission requests).
+    # Open to every peer unless networkPolicy.webhookFrom lists some: what the
+    # API server looks like to a NetworkPolicy depends on the platform and the
+    # CNI, so no default list can be right everywhere.
     - ports:
         - port: {{ .Values.ports.webhook }}
           protocol: TCP
+      {{- with .Values.networkPolicy.webhookFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     # Allow Prometheus to scrape the metrics port (the PodMonitor targets it).
     # Metrics are the webhook's only failure signal — failurePolicy Ignore fails
     # open silently — so blocking the scrape defeats the monitoring this chart

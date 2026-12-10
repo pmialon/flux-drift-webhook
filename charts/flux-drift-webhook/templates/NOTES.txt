@@ -4,9 +4,15 @@ Mode: {{ if .Values.config.auditOnly }}AUDIT-ONLY (logs denials without blocking
 
 {{- if .Values.certManager.enabled }}
 
+{{ if .Values.certManager.issuer.create -}}
+TLS is managed by cert-manager: Certificate "{{ include "flux-drift-webhook.certName" . }}", signed by the chart's own CA
+(Certificate "{{ include "flux-drift-webhook.fullname" . }}-ca", Issuer "{{ include "flux-drift-webhook.fullname" . }}-ca-issuer"). Ensure cert-manager is installed and its
+ca-injector has populated the webhook caBundle.
+{{- else -}}
 TLS is managed by cert-manager ({{ .Values.certManager.issuer.kind }} "{{ include "flux-drift-webhook.issuerName" . }}" +
 Certificate "{{ include "flux-drift-webhook.certName" . }}"). Ensure cert-manager is installed and its
 ca-injector has populated the webhook caBundle.
+{{- end }}
 {{- else }}
 
 TLS is externally managed: secret "{{ .Values.tls.secretName }}" mounted at {{ .Values.config.certDir }},
@@ -26,6 +32,11 @@ with a static caBundle in the ValidatingWebhookConfiguration.
 3. Run the connectivity test:
    helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
 {{- end }}
+
+NOTE: with Helm 4, pass --force-conflicts to `helm upgrade` whenever the upgrade changes the
+ValidatingWebhookConfiguration (webhook.*, service.port, service.name, config.fluxNamespace, or a
+chart version that ships other rules). The running controller owns those fields through
+server-side apply and keeps applying the previous values until the new pods take over.
 
 NOTE: this Helm chart is an alternative to the Kustomize manifests under deploy/.
 By default install it into the Flux namespace (recommended release name "flux-drift-webhook"

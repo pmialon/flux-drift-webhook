@@ -15,7 +15,7 @@ Inspired by [Google Config Sync's drift prevention](https://cloud.google.com/ant
 
 - **Automatic Protection** — Detects Flux-managed resources via labels and prevents unauthorised modifications
 - **Field-Level Protection** — Uses Server-Side Apply (SSA) `managedFields` to allow controllers like HPA/VPA/KEDA to modify fields they own
-- **Whole-API Coverage** — A single wildcard rule (`apiGroups`/`apiVersions`/`resources` = `*`, Scope `*`) covers every kind the cluster serves, including CRDs installed later, with the API-group exclusions carried by CEL `matchConditions`. Cluster-scoped Flux-managed objects (Namespaces, CRDs, ClusterRoles) are protected too; delete a Flux-managed namespace by removing it from Git
+- **Whole-API Coverage** — A single wildcard rule (`apiGroups`/`apiVersions`/`resources` = `*`, Scope `*`, plus the `status` and `finalize` sub-resources when they carry metadata changes) covers every kind the cluster serves, including CRDs installed later, with the API-group exclusions carried by CEL `matchConditions`. Cluster-scoped Flux-managed objects (Namespaces, CRDs, ClusterRoles) are protected too; delete a Flux-managed namespace by removing it from Git
 - **Audit Mode** — Log-only mode for testing before enforcement; would-be denials are still counted in the metrics, so problems are observable from day one
 - **Ownership Conflict Detection** — Surfaces resources declared by two different Kustomizations/HelmReleases under the same name and namespace — a common source of incidents at GitOps scale, where the two reconcilers silently overwrite each other. Every ownership flip is counted in `flux_drift_webhook_ownership_conflicts_total{kind, previous_owner, new_owner}`, naming both culprits. In audit mode nothing is blocked, so the misconfiguration becomes visible without disrupting either reconciler
 - **Inheritance-Aware** — Ignores derived objects (e.g. `Endpoints`/`EndpointSlice`/`CertificateRequest`) that merely inherit a parent's Flux labels, so control-plane controllers and the garbage collector are never blocked
@@ -26,7 +26,7 @@ Inspired by [Google Config Sync's drift prevention](https://cloud.google.com/ant
 | Operation | Resource State | Result |
 |-----------|---------------|---------|
 | **DELETE** | Flux-applied (Flux SSA fieldManager) | ❌ DENY (unless Flux controller, bypass/`reconcile: disabled` annotation, recognised control-plane controller — GC, Job TTL/CronJob, CRD cleanup — or the parent namespace is terminating). Labels inherited only (no Flux fieldManager) → ✅ ALLOW |
-| **UPDATE** | Flux-managed | 🔍 Field-level check against the **old** object (SSA, hierarchy-aware, anti-tampering) |
+| **UPDATE** | Flux-managed | 🔍 Field-level check against the **old** object (SSA, hierarchy-aware, anti-tampering). Also ❌ DENY switching protection off (bypass annotation, Flux opt-out markers) or naming a new owner in `ownerReferences` (deletion by proxy) |
 | **CREATE** | With Flux labels | Owner **inventory is authoritative**: id declared → ❌ DENY for non-Flux actors; id absent → ✅ ALLOW (derived). Unreadable inventory → `ownerReference`/system-controller heuristics, else ❌ fail-closed |
 
 All scopes are covered (`Scope: "*"`): cluster-scoped Flux-managed objects (Namespaces, CRDs, ClusterRoles) are protected too.
@@ -53,7 +53,10 @@ Four properties make the check robust against real drift:
   Flux owns (e.g. `kubectl set image` touching `containers[name="app"]`) is a
   conflict even though the value diff records the list path as a whole.
   Conservatively, any change inside a keyed list Flux partially owns is denied
-  (the bypass annotation is the escape hatch).
+  (the bypass annotation is the escape hatch). Maps are the opposite case:
+  ownership is **per key**, so a label or annotation Flux never wrote can be
+  added next to the ones it did — including on objects Helm installed without
+  server-side apply, whose `managedFields` record the whole map as Helm's.
 - Releasing Flux field ownership **without a value change** (wiping
   `metadata.managedFields`, or server-side-applying a reduced config under the
   `kustomize-`/`helm-controller` manager name) is denied
@@ -128,14 +131,10 @@ git clone https://github.com/pmialon/flux-drift-webhook.git
 cd flux-drift-webhook
 ```
 
-2. **Build the Docker image**
+2. **Deploy to Kubernetes**
 
-```bash
-make docker-build IMG=<your-registry>/flux-drift-webhook:latest
-make docker-push IMG=<your-registry>/flux-drift-webhook:latest
-```
-
-3. **Deploy to Kubernetes**
+The overlays deploy the published image (`ghcr.io/pmialon/flux-drift-webhook`, pinned to the
+release tag in `deploy/overlays/*/kustomization.yaml`); there is nothing to build:
 
 ```bash
 # Dev environment (audit-only mode)
@@ -145,6 +144,20 @@ make deploy-dev
 # --audit-only flag, so denials are enforced rather than merely logged)
 make deploy-prod
 ```
+
+3. **Or deploy an image you built**
+
+Pass the same `IMG` to the build and to the deploy target. Without `IMG`, the deploy targets
+apply the published image whatever was built locally.
+
+```bash
+make docker-build docker-push IMG=<your-registry>/flux-drift-webhook:<tag>
+make deploy-prod IMG=<your-registry>/flux-drift-webhook:<tag>
+```
+
+`IMG` only changes the rendered manifests (`hack/ci-render-overlay.sh` works on a temporary copy
+of `deploy/`); `kustomization.yaml` is left untouched. A reference without tag or digest is
+deployed as `:latest`. An `IMG` exported in the environment counts as given.
 
 ### Deploy via Helm (alternative)
 
@@ -165,6 +178,15 @@ The chart lives in [`charts/flux-drift-webhook/`](charts/flux-drift-webhook) —
 [README](charts/flux-drift-webhook/README.md) for the full values reference. It requires cert-manager
 (or a bring-your-own CA). By default it installs in `flux-system`; to deploy in a dedicated namespace,
 explicitly set `config.fluxNamespace` (e.g. `-n flux-drift-webhook-system --set config.fluxNamespace=flux-system`).
+
+With **Helm 4**, pass `--force-conflicts` to `helm upgrade` whenever the upgrade changes the
+`ValidatingWebhookConfiguration`; and whatever the Helm version, `helm uninstall` can leave a
+re-created `ValidatingWebhookConfiguration` behind. See "Upgrading" and "Uninstall" in the chart
+README.
+
+The chart and the image are signed. [`SECURITY.md`](SECURITY.md#verifying-release-artefacts) gives
+the commands to verify them, and the chart README shows how to install both by the digest that was
+verified.
 
 ### Verification
 
@@ -206,7 +228,7 @@ curl http://localhost:8080/metrics
 | `--namespace-label` | *(empty)* | Optional: namespace label key to filter webhook scope |
 | `--namespace-label-value` | *(empty)* | Optional: required namespace label value (needs `--namespace-label`) |
 | `--namespace-fetch-timeout` | `2s` | Timeout for namespace label lookups |
-| `--system-controller-sas` | *(empty)* | Extra control-plane identities (CSV of `namespace:name` SA shorthands or full `system:` usernames) allowed to CREATE Flux-labelled derived resources and DELETE Flux-applied resources; merged with built-in defaults (env: `SYSTEM_CONTROLLER_SAS`) |
+| `--system-controller-sas` | *(empty)* | Extra control-plane identities (CSV of `namespace:name` SA shorthands or full `system:` usernames) allowed to CREATE Flux-labelled derived resources, DELETE Flux-applied resources and add ownerReferences to them; merged with built-in defaults (env: `SYSTEM_CONTROLLER_SAS`) |
 | `--enable-pprof` | `false` | Expose `/debug/pprof/*` handlers on the metrics server port (disabled by default; env: `ENABLE_PPROF`) |
 | `--default-reconciler-sa` | `flux-reconciler` | CSV of fallback reconciler SA names accepted in the owning namespace when `.spec.serviceAccountName` is unset or the owner is unreadable; set to `""` to disable fallback (env: `DEFAULT_RECONCILER_SA`) |
 | `--webhook-service-name` | `flux-drift-webhook` | Name of the backing Kubernetes Service referenced in the VWC (env: `WEBHOOK_SERVICE_NAME`) |
@@ -238,7 +260,7 @@ Override defaults via environment variables (CLI flags take precedence):
 - `CERT_MANAGER_INJECT_CA_FROM` — Set `cert-manager.io/inject-ca-from` (`<ns>/<cert>`) on the VWC
 - `VWC_RESYNC_INTERVAL` — Override the ValidatingWebhookConfiguration resync interval (`DISCOVERY_INTERVAL` is the deprecated alias)
 - `FAILURE_POLICY` / `EXTRA_EXCLUDED_NAMESPACES` — Override VWC `failurePolicy` and extra excluded namespaces
-- `SYSTEM_CONTROLLER_SAS` — Extra control-plane identities (CSV of `namespace:name` or full `system:` usernames) allowed to CREATE derived resources and DELETE Flux-applied ones
+- `SYSTEM_CONTROLLER_SAS` — Extra control-plane identities (CSV of `namespace:name` or full `system:` usernames) allowed to CREATE derived resources, DELETE Flux-applied ones and add ownerReferences to them
 - `ENABLE_PPROF` — Set to `true` to expose `/debug/pprof/*` on the metrics port (default `false`)
 - `DEFAULT_RECONCILER_SA` — Override or disable (`""`) the multi-tenant fallback reconciler SA list (default `flux-reconciler`)
 - `ALLOW_DRY_RUN` — Set to `true` to allow server-side dry-run requests with warnings (default `false`)
@@ -262,7 +284,12 @@ unless the existing resource carries `fluxcd.io/drift-prevention-bypass: disable
 or (for Kustomization-owned resources) `kustomize.toolkit.fluxcd.io/reconcile: disabled`
 to enable a deliberate hand-off — see [Ownership Conflict Detection](#core-capabilities).
 Initial adoption of an unlabelled resource by Flux is allowed without recording a
-conflict.
+conflict. So is the adoption of an **orphan**: when every owner named by the existing
+labels is proven absent (the read answered NotFound — an owner that merely cannot
+be read proves nothing), a Flux reconciler may relabel the object. Objects left
+behind by a Kustomization deleted without pruning, or renamed, would otherwise be
+out of reach of every later owner. See [Known Limits](#known-limits) for what this
+means for objects a platform team applies into tenant namespaces.
 
 In **multi-tenant** setups Flux reconciles via an impersonated per-tenant service
 account. The webhook resolves the legitimate identity dynamically: it reads
@@ -282,6 +309,20 @@ object is denied (`denied_bypass_annotation_added`): otherwise adding it would
 never conflict with the Flux field set, and the *next* request would be waved
 through (two-step bypass).
 
+The same guard covers the opt-out markers **Flux itself** honours on the
+in-cluster object, none of which touches a Flux-managed field:
+
+| Marker | What Flux stops doing |
+|--------|-----------------------|
+| `kustomize.toolkit.fluxcd.io/reconcile: disabled` | applying and pruning the object |
+| `kustomize.toolkit.fluxcd.io/ssa: ignore` | applying and pruning the object |
+| `kustomize.toolkit.fluxcd.io/prune: disabled` | deleting the object once Git drops it |
+| `helm.toolkit.fluxcd.io/driftDetection: disabled` | detecting and correcting drift on the object |
+| `helm.sh/resource-policy: keep` | (Helm itself) deleting the object when an upgrade, rollback or uninstall drops it |
+
+They are matched the way Flux matches them: as a label **or** an annotation,
+with the value compared case-insensitively.
+
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
@@ -296,14 +337,27 @@ metadata:
 
 #### 2b. Reconcile Disabled (abandonment)
 
-`kustomize.toolkit.fluxcd.io/reconcile: disabled` on the existing object is
-honoured as a bypass (`allowed_reconcile_disabled`): kustomize-controller skips
-such objects entirely, so drift prevention on them would be incoherent. To
-un-manage a resource without deleting it, apply that annotation (plus
-`kustomize.toolkit.fluxcd.io/prune: disabled` if you will remove it from Git)
-**via Git**, wait for Flux to reconcile, then manage it freely. Introducing the
-annotation directly is denied like the bypass annotation; HelmRelease-owned
-objects are unaffected (helm-controller has no per-object equivalent).
+The annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` on the existing
+object is honoured as a bypass (`allowed_reconcile_disabled`): kustomize-controller
+skips such objects entirely, so drift prevention on them would be incoherent.
+HelmRelease-owned objects are unaffected (helm-controller has no per-object
+equivalent). Introducing the marker directly is denied like the bypass
+annotation.
+
+kustomize-controller never delivers this marker itself: it stops applying an
+object as soon as its desired **or** in-cluster state carries it, so adding it
+to a manifest in Git changes nothing on an object that already exists. To
+un-manage a resource without deleting it, go through the bypass annotation
+instead:
+
+1. In Git, add `fluxcd.io/drift-prevention-bypass: disabled` and
+   `kustomize.toolkit.fluxcd.io/prune: disabled` to the manifest; wait for Flux
+   to apply them.
+2. Remove the manifest from Git: prune is skipped, the object stays and is
+   freely manageable.
+
+To pause reconciliation of a single object, apply the bypass annotation via Git
+first, then `kubectl annotate` it with `kustomize.toolkit.fluxcd.io/reconcile=disabled`.
 
 #### 2c. Ignored Fields (`.spec.ignore` & `HelmRelease.spec.driftDetection.ignore`)
 
@@ -330,12 +384,16 @@ Each rule's `paths` are RFC 6901 JSON pointers; the optional `target` Selector
 Flux's own selector semantics. The owning Kustomization or HelmRelease is read
 from the cache only when an edit would otherwise be denied — **no new RBAC**
 (the existing get/list/watch on `kustomizations` and `helmreleases` suffices).
-Fail-closed: an unreadable owner or a malformed matching rule waives nothing.
+Fail-closed: an unreadable owner or a malformed matching rule waives nothing, and
+neither do the rules of an owner whose ignore list exceeds 64 KiB of JSON (they are
+not cached). Selector regexes are bounded by a per-request work budget; over it,
+the rules waive nothing either.
 
 **Limitation:** the value diff is schema-blind and records a keyed-list/array edit
 as the whole list path, so an ignore pointer that descends into an array index or
 keyed-list member (e.g. `/spec/template/spec/containers/0/image`) does **not**
 waive — use a pointer at or above the list path (`/spec/template/spec/containers`).
+A root pointer (`""`) waives nothing.
 
 #### 3. Resource Being Deleted
 
@@ -403,9 +461,20 @@ metadata:
 
 #### 5. Sub-resources
 
-Requests for a sub-resource (`status`, `scale`, …) are allowed
-(`allowed_subresource`) — they do not carry the parent object needed for drift
-evaluation.
+Requests for a sub-resource (`scale`, `eviction`, `exec`, …) are allowed
+(`allowed_subresource`): an autoscaler writing through `scale` never meets the
+webhook.
+
+Two sub-resources are the exception. For built-in kinds the API server stores
+the **metadata** written through `status` and `finalize` on the parent object,
+so an `UPDATE` through either is evaluated exactly like an `UPDATE` on the
+resource itself — `kubectl patch --subresource=status` cannot be used to add
+the bypass annotation, strip the Flux labels or name a new owner. Only requests
+that change `labels`, `annotations`, `ownerReferences` or `finalizers` are
+forwarded to the webhook (a CEL `matchCondition` filters the rest), so ordinary
+status writes cost nothing. A controller that legitimately writes metadata this
+way — the cloud provider's service controller adds its load-balancer finalizer
+through a status patch — is allowed as long as Flux does not declare the field.
 
 #### 6. Excluded API groups
 
@@ -414,6 +483,35 @@ Requests targeting `admissionregistration.k8s.io` are always allowed
 a `ValidatingWebhookConfiguration` deployed *by Flux* carries Flux labels and a
 Flux `fieldManager`, so guarding it would deny every write to it — including the
 one needed to repair it.
+
+### Owner References (Deletion by Proxy)
+
+The garbage collector deletes an object once all its owners are gone, and its
+DELETE is allowed like any other control-plane lifecycle deletion. A non-Flux
+UPDATE naming a **new owner** in `.metadata.ownerReferences` of a Flux-applied
+object is therefore denied (`denied_owner_reference_added`): pointing an object
+at an owner that does not exist — or one the requester can delete — would
+otherwise delete it with nothing more than `patch` rights. Removing a reference,
+or changing only `controller`/`blockOwnerDeletion`, stays allowed.
+
+Controllers that legitimately adopt Flux-applied objects (Cluster API setting
+the `Cluster` as owner of the infrastructure objects you keep in Git, for
+instance) need one of:
+
+```yaml
+# In the owning Kustomization (or HelmRelease .spec.driftDetection.ignore).
+# The pointer must be exactly /metadata/ownerReferences: "" or /metadata do not
+# waive this check.
+spec:
+  ignore:
+    - paths: ["/metadata/ownerReferences"]
+      target:
+        group: infrastructure\.cluster\.x-k8s\.io
+```
+
+or an entry in `--system-controller-sas` (which also lets that identity delete
+Flux-applied objects — appropriate for a lifecycle controller, too broad for
+anything else).
 
 ## Protection Scope and Limits
 
@@ -435,9 +533,96 @@ Namespaces excluded from interception — nothing in them is ever drift-protecte
   *and* independently in the handler), so the webhook cannot lock itself out of its own
   configuration.
 
-Also out of scope: sub-resources (`status`, `scale` — an autoscaler writing through the scale
-sub-resource is always allowed) and anything without a Flux ownership label (the API server
-does not even forward it).
+Also out of scope: sub-resources other than metadata changes through `status`/`finalize`
+(an autoscaler writing through the scale sub-resource is always allowed) and anything without
+a Flux ownership label (the API server does not even forward it).
+
+### Known Limits
+
+Drift prevention pins what Git declares against everyone but Flux. It is not an
+authorization layer, and it is worth knowing where it stops:
+
+- **Only declared fields are pinned.** Protection is per field, read from Flux's
+  `managedFields`. A field the manifest does not set belongs to whoever writes
+  it — that is what lets an autoscaler own `.spec.replicas`, and it equally lets
+  anyone with `patch` rights add `initContainers`, set `hostNetwork` or
+  `serviceAccountName`, pause a Deployment or add a finalizer when Git is silent
+  on those fields. Declare the fields you need pinned (an explicit
+  `serviceAccountName`, `hostNetwork: false`, …) and leave workload hardening to
+  Pod Security Admission or a policy engine.
+- **Whoever can act as the reconciler is the reconciler.** In multi-tenant mode
+  the owning identity is the tenant service account named by
+  `.spec.serviceAccountName` (or `--default-reconciler-sa`). A principal able to
+  impersonate it or mint its tokens is indistinguishable from Flux: keep
+  `impersonate` and `serviceaccounts/token` out of tenant roles.
+- **CREATE protection is a squat guard, not a reservation.** A CREATE is vetoed
+  when it carries Flux labels and its id is in the named owner's inventory. An
+  object created *without* Flux labels is never forwarded to the webhook, and one
+  whose labels name an owner that does not declare it is treated as a derived
+  object. Neither gains protection — both lack a Flux field manager — and Flux
+  takes over the fields Git declares on its next apply, but fields written under
+  another field manager can survive that apply.
+- **Admission configuration is exempt.** `admissionregistration.k8s.io` is never
+  guarded (see above), so Flux-managed `ValidatingAdmissionPolicy` objects, their
+  bindings and webhook configurations can be changed by anyone RBAC allows; Flux
+  restores them on its next reconciliation.
+- **Lifecycle controllers stay able to delete.** The garbage collector and the
+  namespace, TTL-after-finished and CronJob controllers must be able to delete
+  Flux-applied objects, as must the Pod garbage collector and the node
+  controller for the Pods of a gone or tainted node. Naming a new owner is guarded (see
+  [Owner References](#owner-references-deletion-by-proxy)); setting an undeclared
+  `spec.ttlSecondsAfterFinished` on a finished Job is not — declare it in Git if
+  a re-run of that Job matters.
+- **Sub-resources that do not carry the parent object.** Only metadata changes
+  through `status` and `finalize` are evaluated. Two others act on a
+  Flux-applied *bare Pod* (one declared in Git as a `Pod`, not created by a
+  workload controller): `pods/eviction` deletes it without a DELETE request the
+  webhook could see — blocking evictions would wedge node drains — and
+  `pods/binding`, a scheduler-level right, copies the Binding's annotations
+  onto a Pod that is not scheduled yet, the bypass annotation included. Do not
+  grant `pods/binding` or wildcard resources (`*` covers every sub-resource) to
+  principals the webhook is meant to constrain.
+- **Helm installs without server-side apply and the ten-manager cap.** The API
+  server keeps ten `Update` field managers per object and folds the oldest
+  into `ancient-changes`; for an object Helm installed without server-side
+  apply that can be helm-controller's entry. The webhook then reads the folded
+  entry as the Helm install, so the object stays guarded — along with the
+  fields the other folded writers owned, until the next Helm upgrade. Only a
+  HelmRelease inventory that does not list the object lifts this.
+- **Other sub-resources that carry the parent.** Only `status` and `finalize`
+  are evaluated. `certificatesigningrequests/approval` stores metadata, so
+  whoever may approve a Flux-applied CSR may annotate it. On a custom resource
+  with top-level fields besides `spec` and `status`, a forced server-side
+  apply through `status` takes ownership of those fields from Flux without
+  changing them, after which they are no longer pinned. Keep `approval` and
+  `patch <resource>/status` for the controllers that need them.
+- **Deleting the container deletes the content.** A Namespace or CRD that Flux
+  does not manage is not protected, and deleting it removes the Flux-applied
+  objects it holds. Declare the Namespace (or CRD) in Git and it is guarded
+  like any other object.
+- **An orphan belongs to the next Flux reconciler that takes it.** Any identity
+  the webhook recognises as a Flux reconciler — tenant reconcilers included —
+  may relabel an object whose previous Kustomization/HelmRelease no longer
+  exists, if RBAC lets it patch the object. Nothing reconciles an orphan, so
+  there is no desired state left to protect, and RBAC is the authority. Mind
+  the window when a platform Kustomization applies guard-rails (NetworkPolicy,
+  ResourceQuota, RoleBinding) into a tenant namespace: while that Kustomization
+  does not exist — deleted without pruning, or between the two halves of a
+  rename — the tenant's reconciler can take those objects over and then edit
+  or delete them, and the platform's new Kustomization is refused
+  (`denied_wrong_flux_controller`, visible in
+  `flux_drift_webhook_ownership_conflicts_total`) until an administrator
+  intervenes. Where that matters, do not give tenants RBAC on such objects:
+  the webhook is then not the only thing standing between them.
+- **Fail-open by default.** With `failurePolicy: Ignore` the guard is
+  best-effort: every request is admitted unchecked while the webhook is down,
+  unreachable from the API server, slower than its timeout or overloaded.
+  `failurePolicy: Fail` (`webhook.failurePolicy=Fail`, or `--failure-policy=Fail`
+  together with the manifest) makes the guard hold, at the price of refusing
+  every write to Flux-labelled objects — Flux's own reconciliations included —
+  for as long as the webhook cannot be called. See
+  [`SECURITY.md`](SECURITY.md#security-model), [Troubleshooting](#troubleshooting)
+  and the `FluxDriftWebhookDown` / `FluxDriftWebhookFailOpen` alerts.
 
 ## Rolling Out Enforcement
 
@@ -456,14 +641,21 @@ Audit first, enforce once the audit stream is clean:
      (stop declaring the field) or add the field to `Kustomization.spec.ignore` /
      `HelmRelease.spec.driftDetection.ignore`.
    - `denied_wrong_flux_controller` — two reconcilers own the same object; give it one owner
-     (see `flux_drift_webhook_ownership_conflicts_total` for the pair).
+     (see `flux_drift_webhook_ownership_conflicts_total` for the pair). It clears by itself
+     when the previous owner was deleted or renamed: the next reconciliation adopts the object.
    - `denied_create_inventory_unavailable` — the webhook cannot read the owning
      Kustomization/HelmRelease: RBAC, cache sync, or genuinely missing owner. Check
      `flux_drift_webhook_owner_lookup_errors_total`. Enforcing with these present will break
      legitimate derived-object creation.
-   - `denied_bypass_annotation_added` — someone attempting a manual bypass; expected to stay.
+   - `denied_bypass_annotation_added` — someone attempting a manual bypass (the bypass
+     annotation or a Flux opt-out marker); expected to stay.
+   - `denied_owner_reference_added` — a requester naming a new owner on a Flux-applied object.
+     From a human it is an attempted deletion by proxy; from an operator that adopts objects
+     you keep in Git (Cluster API…), allow it with a `/metadata/ownerReferences` ignore rule
+     (see [Owner references](#owner-references-deletion-by-proxy)) **before** enforcing.
 4. **Flip to enforce** (`deploy/overlays/prod`, or `config.auditOnly=false`) and keep the
-   shipped PrometheusRule alerts active — `FluxDriftWebhookDown` is your fail-open signal.
+   shipped PrometheusRule alerts active — `FluxDriftWebhookDown` and
+   `FluxDriftWebhookFailOpen` are your fail-open signals.
 
 The full decision-reason reference lives in [AGENTS.md](AGENTS.md) (Prometheus Metrics
 section); the machine-readable list is `webhook.AllDecisionReasons`.
@@ -478,12 +670,12 @@ The webhook exposes metrics on `:8080/metrics`:
 |--------|------|-------------|
 | `flux_drift_webhook_requests_total` | Counter | Total admission requests by operation and decision |
 | `flux_drift_webhook_denials_total` | Counter | Total denied requests by operation and kind |
-| `flux_drift_webhook_ownership_conflicts_total` | Counter | Dual/multiple ownership conflicts by kind and the conflicting Flux owners (`previous_owner`/`new_owner`) |
+| `flux_drift_webhook_ownership_conflicts_total` | Counter | Dual/multiple ownership conflicts by kind and the conflicting Flux owners (`previous_owner`/`new_owner`); at most 256 owner pairs are tracked, later ones count as `<overflow>` |
 | `flux_drift_webhook_latency_seconds` | Histogram | Request processing latency |
 | `flux_drift_webhook_config_updates_total` | Counter | ValidatingWebhookConfiguration updates (`status="success"|"error"`, pre-initialized) |
-| `flux_drift_webhook_config_sync_success` | Gauge | Whether the last VWC reconciliation succeeded (`1`) or failed (`0`) |
-| `flux_drift_webhook_vwc_cabundle_valid` | Gauge | Whether every VWC entry currently carries a non-empty `caBundle` (`1`) or not (`0`) |
-| `flux_drift_webhook_owner_lookup_errors_total` | Counter | Failed reads of the owning Kustomization/HelmRelease (the root cause behind fail-closed CREATE denials and lost drift-ignore waivers) |
+| `flux_drift_webhook_config_sync_success` | Gauge | Whether the last VWC reconciliation succeeded (`1`) or failed (`0`). Set on the leader only — every other replica exports `0`: query it through `max` |
+| `flux_drift_webhook_vwc_cabundle_valid` | Gauge | Whether every VWC entry currently carries a non-empty `caBundle` (`1`) or not (`0`). Leader-only as well (`max`); refreshed at each VWC reconciliation, so it can lag a `caBundle` change by one `--vwc-resync-interval` |
+| `flux_drift_webhook_owner_lookup_errors_total` | Counter | Failed reads of the owning Kustomization/HelmRelease, NotFound included (the root cause behind fail-closed CREATE denials and lost drift-ignore waivers) |
 
 ### Example Prometheus Queries
 
@@ -513,17 +705,30 @@ alongside the PodMonitor:
 | Alert | Severity | Fires when |
 |-------|----------|-----------|
 | `FluxDriftWebhookDown` | critical | No healthy scrape target for 15m — pods gone, PodMonitor deleted or scrape blocked. This is the fail-open window. |
-| `FluxDriftWebhookCABundleMissing` | critical | `flux_drift_webhook_vwc_cabundle_valid == 0` for 5m — API server TLS calls fail open under `failurePolicy: Ignore` |
-| `FluxDriftWebhookConfigUpdateFailing` | critical | The ValidatingWebhookConfiguration re-apply has been failing for 10m (protection may be disarmed) |
+| `FluxDriftWebhookFailOpen` | warning | kube-apiserver has kept failing to call the webhook for 20m and admitted those requests unchecked (`apiserver_admission_webhook_fail_open_count`) — pods up but unreachable from the control plane, `caBundle` not matching the serving certificate, timeouts |
+| `FluxDriftWebhookFailClosed` | critical | Same failed calls under `failurePolicy: Fail`: writes to Flux-labelled objects are rejected (`apiserver_admission_webhook_rejection_count{error_type="calling_webhook_error"}`) |
+| `FluxDriftWebhookCABundleMissing` | critical | No replica reports a populated `caBundle` for 5m (`max(flux_drift_webhook_vwc_cabundle_valid) == 0`) — API server TLS calls fail open under `failurePolicy: Ignore` |
+| `FluxDriftWebhookConfigUpdateFailing` | critical | No replica reports a successful VWC apply, or apply errors keep recurring, for 10m (protection may be disarmed) |
 | `FluxDriftWebhookOwnerLookupErrors` | warning | Sustained failures reading owning Kustomization/HelmRelease objects (`owner_lookup_errors_total`) |
 | `FluxDriftWebhookHighLatency` | warning | P99 admission latency exceeds 2s for 5m (approaching the 3s VWC fail-open timeout) |
 | `FluxDriftWebhookDenySpike` | warning | Sustained denial rate above 1 req/s for 10m (something is fighting drift prevention) |
 | `FluxDriftWebhookOwnershipConflict` | warning | Two Flux reconcilers are flipping ownership of the same resource |
 
+`FluxDriftWebhookFailOpen` and `FluxDriftWebhookFailClosed` read kube-apiserver metrics: they
+stay silent unless the same Prometheus scrapes the API server (the kube-prometheus-stack
+default), and on managed control planes that do not expose those counters they are inert. The
+counters are ALPHA in Kubernetes. Their label matcher assumes the default webhook name
+(`kustomize.` / `helm.` + `flux-drift-webhook.fluxcd.io`) in `deploy/base`; the chart renders the
+configured name. `config_sync_success` and `vwc_cabundle_valid` are set on the leader only; every
+other replica exports `0`, so query them through `max` as the shipped rules do.
+
 Both manifests require the Prometheus Operator CRDs (PodMonitor, PrometheusRule). The
 NetworkPolicy shipped in the base and the chart allows ingress to the metrics port so the
-scrape actually works; the chart can restrict the allowed peers via `networkPolicy.metricsFrom`
-and optionally enforce `networkPolicy.egress`.
+scrape actually works; the chart can restrict the allowed peers via `networkPolicy.webhookFrom`
+(webhook port — what the API server looks like to a NetworkPolicy depends on the platform and
+the CNI, so there is no default) and `networkPolicy.metricsFrom` (metrics port), and optionally
+enforce `networkPolicy.egress`. With `podMonitor.enabled=false`, set `prometheusRule.job` to the
+scrape job `FluxDriftWebhookDown` must watch; the chart refuses to render otherwise.
 
 ### Health Endpoints
 
@@ -535,10 +740,15 @@ and optionally enforce `networkPolicy.egress`.
 The webhook's informer caches are cluster-wide, so memory grows with the GitOps estate — every
 Namespace, every Kustomization/HelmRelease (whose `.status.inventory` enumerates each object Flux
 manages). To keep that footprint bounded, the cache stores only what the handler reads:
-Kustomizations/HelmReleases are stripped to `.spec.serviceAccountName`, `.spec.ignore`,
-`.spec.driftDetection` and `.status.inventory` (dropping large annotations like
-`last-applied-configuration`); Namespaces are watched metadata-only; `managedFields` never enter
-the cache.
+Kustomizations/HelmReleases are reduced to `.spec.serviceAccountName`, their drift-ignore rules
+and `.status.inventory`, the last two held as compact text rather than decoded objects (about the
+size of the inventory ids; large annotations like `last-applied-configuration` are dropped);
+Namespaces are watched metadata-only; `managedFields` never enter the cache. Ignore rules above
+64 KiB of JSON per Kustomization/HelmRelease are not cached and waive nothing.
+
+Nothing bounds the **number** of Kustomizations or HelmReleases a tenant creates, nor the length
+of their inventories. A `count/kustomizations.kustomize.toolkit.fluxcd.io` ResourceQuota in
+tenant namespaces is the usual bound (not tested with this webhook).
 
 The shipped defaults (`requests.memory: 64Mi`, `limits.memory: 128Mi`, `GOMEMLIMIT=100MiB`) are
 sized for clusters up to a few thousand namespaces and a few hundred Kustomizations with
@@ -554,7 +764,7 @@ OOM-killed webhook fails open silently (`failurePolicy: Ignore`), which is exact
 
 ```
 flux-drift-webhook/
-├── cmd/webhook/              # Main entry point & CLI/drain/readiness tests
+├── cmd/webhook/              # Main entry point, CLI/drain/readiness tests, shipped-VWC parity test
 ├── internal/
 │   ├── config/              # Shared constants, identities & namespace exclusions
 │   ├── controller/          # VWC controller + envtest VWC & live TLS admission suites
@@ -563,7 +773,7 @@ flux-drift-webhook/
 │       ├── handler.go       # Admission handler
 │       ├── fields.go        # SSA field protection & value diff
 │       ├── ignore.go        # Kustomization .spec.ignore & HelmRelease .spec.driftDetection.ignore
-│       ├── cache.go         # Cache diet (StripOwnerForCache, metadata-only Namespaces)
+│       ├── cache.go         # Cache diet (compact owners, metadata-only Namespaces)
 │       ├── reasons.go       # Decision-label contract constants
 │       ├── auth.go          # Flux & system-controller identity matching
 │       ├── labels.go        # Label & bypass detection
@@ -576,8 +786,12 @@ flux-drift-webhook/
 │       └── prod/            # Enforce mode (no --audit-only patch)
 ├── hack/
 │   ├── boilerplate.go.txt   # Apache-2.0 header template (enforced by goheader)
-│   └── test-helm-chart.sh   # Positive + negative Helm chart & schema test suite
-├── e2e/                     # E2E suites (audit, enforce, live Helm install) & vendored manifests
+│   ├── ci-install-tools.sh  # Pinned, checksum-verified CI tools
+│   ├── ci-render-overlay.sh # Renders an overlay, optionally with another image (make deploy-* IMG=)
+│   ├── release/             # Release scripts run by release.yaml and release-dry-run.yaml
+│   └── test-helm-chart.sh   # Helm chart suite: renders, parity with deploy/base, refused values
+├── e2e/                     # E2E suites (audit, enforce, Helm chart) & vendored manifests
+├── .github/workflows/       # ci, codeql, dependency-review, scorecard, scan, release, release-dry-run
 └── .dockerignore
 ```
 
@@ -596,11 +810,12 @@ make test
 # Run linter
 make lint
 
-# Verify everything (fmt, vet, tidy, generate, lint, structure, build, test,
-# kubeconform manifests, and a clean-tree check)
+# Verify everything (fmt, vet, tidy, generate, lint — Go, workflows, shell, Dockerfile —
+# structure, dependency graph, build, test, coverage floor, kubeconform manifests, and a
+# clean-tree check). zizmor, shellcheck and hadolint are skipped with a message when not installed.
 make verify
 
-# Full local CI (verify + docker build + envtest integration + fuzz smoke test + kind e2e)
+# Full local CI (verify + govulncheck + docker build + envtest integration + fuzz smoke test + kind e2e)
 make ci
 ```
 
@@ -610,14 +825,18 @@ The suite has five tiers:
 
 1. **CGO-free stdlib unit tests & alert contract** (`make test`) — run on any host; covers all
    packages (`cmd/webhook`, `internal/config`, `internal/controller`, `internal/metrics`,
-   `internal/webhook`), exercises the fuzz seed corpora, verifies the 26-reason decision-label
-   contract (`TestDecisionLabelContract`), and validates the 7 shipped `PrometheusRule` alerts
-   against registered collectors and Helm chart parity (`TestPrometheusRuleAlertContract`).
-   `make test-race` adds the race detector (requires CGO).
+   `internal/webhook`), exercises the fuzz seed corpora, verifies the 27-reason decision-label
+   contract (`TestDecisionLabelContract`), validates the 9 shipped `PrometheusRule` alerts
+   against registered collectors and Helm chart parity (`TestPrometheusRuleAlertContract`), and
+   compares the shipped `ValidatingWebhookConfiguration` (Kustomize and chart) with what the
+   controller applies (`TestShippedVWCMatchesControllerApply`; needs `kustomize` and `helm`,
+   skipped without them). `make test-race` adds the race detector (requires CGO), and
+   `make coverage-check` fails below the coverage floor (`COVERAGE_MIN`).
 2. **Manifest & Helm positive/negative verification** (`make verify-manifests` /
-   `./hack/test-helm-chart.sh`) — validates Kustomize overlays with `kubeconform` plus 12 positive
-   Helm renders (default, dev/prod, BYO-TLS, ClusterIssuer, Ed25519/RSA, dedicated namespace,
-   egress, PDB, `test-connection`) and 13 negative JSON-schema/render-guard failure assertions.
+   `./hack/test-helm-chart.sh`) — validates Kustomize overlays with `kubeconform`, then `helm lint`,
+   26 chart renders each checked on the objects its values are about, parity of the chart with
+   `deploy/base` wherever both describe the same object, and 27 sets of values the schema or a
+   template guard must refuse. Runs with Helm 3 or 4.
 3. **Native Go fuzz targets** (`make fuzz-smoketest`) — smoke run over all 8 fuzz targets in
    `internal/webhook/fuzz_test.go`.
 4. **Envtest integration suite** (`make test-integration`) — Go tests behind the
@@ -625,7 +844,9 @@ The suite has five tiers:
    1.30.3 and 1.37.0 in CI), covering VWC SSA/CEL and live TLS `AdmissionReview` end-to-end flows.
 5. **Kind E2E suite** (`make test-e2e`) — spins up a kind cluster with vendored cert-manager,
    Prometheus Operator CRDs, Flux, and podinfo; runs the audit suite, the enforce suite
-   (`E1`–`E16`, `H1`–`H5`), and a live `helm upgrade --install` + `helm test`.
+   (`E1`–`E22`, `H1`–`H5`) and the Helm chart suite (`C1`–`C9`: install, `helm test`, a refused
+   request, and an upgrade changing a value Helm and the controller both apply). The cluster gets
+   a private kubeconfig; yours is left untouched.
 
 ```bash
 # Unit tests (CGO-free; runs the fuzz seed corpora and alert contract)
@@ -643,7 +864,7 @@ make test-integration
 # Fuzz smoke test (all 8 targets)
 make fuzz-smoketest
 
-# E2E tests (requires kind)
+# E2E tests (requires docker, kind, kubectl, kustomize, helm and curl)
 make test-e2e
 
 # Coverage report
@@ -664,7 +885,10 @@ go run ./cmd/webhook --audit-only=true --log-encoding=console
 kind create cluster --name webhook-dev
 make docker-build IMG=flux-drift-webhook:dev
 kind load docker-image flux-drift-webhook:dev --name webhook-dev
-make deploy-dev
+# Deploy the image just loaded. Use a tag other than `latest`: with `:latest` the
+# default imagePullPolicy is Always and the image loaded into kind is never used.
+# (The overlay needs cert-manager and the PodMonitor/PrometheusRule CRDs; e2e/ vendors them.)
+make deploy-dev IMG=flux-drift-webhook:dev
 ```
 
 ### CI Pipeline
@@ -672,40 +896,62 @@ make deploy-dev
 The GitHub Actions CI workflow (`.github/workflows/ci.yaml`) runs the following gates on every pull
 request and push to `main`:
 
-- `lint` — `golangci-lint` (including `gosec`, `goheader`, `revive`, `gocyclo`)
-- `test` — `go vet`, unit tests with `-race` + coverage, and `govulncheck`
+- `lint` — `golangci-lint` (including `gosec`, `goheader`, `revive`, `gocyclo`); the `integration` build tag is set, so the envtest suite is linted too
+- `workflow-lint` — `actionlint` (with `shellcheck` on every `run:` script) and `zizmor` over `.github/`
+- `shell-lint` — `shellcheck` over `e2e/*.sh` and `hack/*.sh`
+- `docker-lint` — `hadolint` over the `Dockerfile`
+- `test` — `go vet`, the dependency-graph check (`make verify-deps`), unit tests with `-race` + coverage, the coverage floor (`make coverage-check`) and `govulncheck`
 - `verify-codegen` — confirms `go fmt`/`go vet`/`go mod tidy`/`go generate` leave the tree clean
 - `fuzz` — smoke run of all 8 native Go fuzz targets
 - `integration` — envtest integration suite (matrixed on Kubernetes 1.30.3 and 1.37.0)
-- `manifests` — `kubeconform` validation of the Kustomize overlays
-- `helm` — `helm lint` plus `helm template | kubeconform` (default, dev/prod, BYO-TLS, dedicated namespace)
-- `e2e` — kind cluster end-to-end suite (audit + enforce + live Helm install and `helm test`)
-- `build` — multi-arch container image build (no push)
+- `manifests` — `kubeconform` validation of the Kustomize overlays, and a render of both overlays with an image override (what `make deploy-* IMG=...` applies)
+- `helm` — `./hack/test-helm-chart.sh` (`helm lint`, 26 checked renders, parity with `deploy/base`, 27 refused sets of values)
+- `e2e` — kind cluster end-to-end suite (audit + enforce + Helm chart: install, `helm test`, upgrade); diagnostics are uploaded when it fails
+- `build` — multi-arch container image build (no push, no QEMU: the Dockerfile cross-compiles), then a Trivy scan of the amd64 image (a fixable HIGH/CRITICAL CVE fails the job)
 
-Weekly post-release scans run via `.github/workflows/scan.yaml` (Trivy on the published `:latest`
-image and `govulncheck` on `main`). Releases are cut by `.github/workflows/release.yaml` on `v*`
-tags: gated by tests + `govulncheck` + `helm lint`, publishing a cosign-signed multi-arch image to
-`ghcr.io/pmialon/flux-drift-webhook` (with SBOM and SLSA Build Level 3 provenance), a cosign-signed
-OCI Helm chart, and a GitHub release with signed checksums (see [`SECURITY.md`](SECURITY.md)).
+Three more workflows run alongside: `codeql.yaml` (CodeQL for Go on pull requests, pushes to
+`main` and weekly), `dependency-review.yaml` (fails a pull request that brings in a dependency
+version with a known vulnerability) and `scorecard.yaml` (OpenSSF Scorecard on pushes to `main`
+and weekly, published to api.scorecard.dev and to code scanning).
+
+Weekly post-release scans run via `.github/workflows/scan.yaml`: Trivy on the image of the highest
+stable release (by its version tag) and on `:latest`, `govulncheck` on `main` and on the source of
+that release. A scanner that could not run is reported as such, not as a finding, and a new result
+is added as a comment when the issue is already open. Releases are cut by
+`.github/workflows/release.yaml` on `v*` tags: gated by tests + `govulncheck` + `helm lint`, the
+multi-arch image and the OCI Helm chart are pushed by digest, cosign-signed (the image with SBOM and
+SLSA Build Level 3 provenance) and verified before they receive the version tag; the GitHub release
+with signed checksums is published last (see [`SECURITY.md`](SECURITY.md) and the Releasing section
+of [`DEVELOPMENT.md`](DEVELOPMENT.md#releasing)). `.github/workflows/release-dry-run.yaml` rehearses
+that path against a throw-away registry on pull requests that touch it.
+
+The workflows added or rebuilt for the next release (the lint jobs, CodeQL, Scorecard, dependency
+review, the image scan, the release pipeline and its dry-run) were exercised locally only; their
+first run on GitHub-hosted runners is still to come.
 
 ## Troubleshooting
 
 <details>
 <summary>Webhook denies legitimate controller updates (HPA, VPA, KEDA)</summary>
 
-**Cause**: The controller's `managedFields` may not be correctly registered.
+**Cause**: the field the controller writes is declared in Git, so Flux owns it.
+The decision depends only on Flux's entry in `managedFields` — not on who the
+writer is, nor on whether it uses Server-Side Apply.
 
 **Solution**:
-1. Check if the controller uses Server-Side Apply (SSA)
-2. Verify `managedFields` in the resource:
+1. Read the denial: it lists the conflicting paths.
+2. Confirm Flux owns them (the `kustomize-controller` / `helm-controller` entry):
    ```bash
-   kubectl get deployment <name> -n <namespace> -o yaml | grep -A 20 managedFields
+   kubectl get deployment <name> -n <namespace> --show-managed-fields -o yaml
    ```
-3. If the controller does **not** use SSA, the webhook cannot attribute its change
-   and will deny it. Exclude the field via the owning Kustomization's
-   `.spec.ignore` or HelmRelease's `.spec.driftDetection.ignore` (see
+3. Remove the field from the manifest in Git so that Flux stops claiming it — for
+   an autoscaler, drop `.spec.replicas`.
+4. Where that is not possible — any change inside a keyed list Flux partly owns
+   (containers, env, volumes) is a conflict as a whole — exclude the path via the
+   owning Kustomization's `.spec.ignore` or HelmRelease's
+   `.spec.driftDetection.ignore` (see
    [2c](#2c-ignored-fields-specignore--helmreleasespecdriftdetectionignore)), or use the bypass
-   annotation. Allowlisting such controllers on UPDATE is a
+   annotation. Allowlisting controllers on UPDATE is a
    [future improvement](#future-improvements).
 </details>
 
@@ -727,20 +973,28 @@ never landed rather than a discovery problem.
 </details>
 
 <details>
-<summary>Webhook denies all requests with timeout</summary>
+<summary>Admission calls to the webhook time out or fail TLS</summary>
 
-**Cause**: Certificate issues or webhook service unreachable.
+**Cause**: Certificate issues or webhook service unreachable. Under the default
+`failurePolicy: Ignore` the API server then **allows** the request — protection
+is silently off, and the symptom is a gap in `flux_drift_webhook_requests_total`
+rather than an error. Under `failurePolicy: Fail` every write to a Flux-labelled
+object is denied instead.
 
 **Solution**:
-1. Check cert-manager Certificate status:
+1. Check cert-manager Certificate status (the serving certificate and the CA that signs it):
    ```bash
-   kubectl get certificate -n flux-system flux-drift-webhook
+   kubectl get certificate -n flux-system flux-drift-webhook flux-drift-webhook-ca
+   kubectl get issuer -n flux-system flux-drift-webhook-issuer flux-drift-webhook-ca-issuer
    ```
 2. Verify webhook Service and Endpoints:
    ```bash
    kubectl get svc,endpoints -n flux-system flux-drift-webhook
    ```
 3. Check webhook pod status and logs
+4. If the pods are healthy and `FluxDriftWebhookFailOpen` fires, the API server cannot reach
+   them: check the NetworkPolicy peers (`networkPolicy.webhookFrom`), firewalls, and that the
+   `caBundle` of the ValidatingWebhookConfiguration matches the serving certificate
 </details>
 
 <details>
@@ -762,9 +1016,11 @@ kubectl scale deployment flux-drift-webhook -n flux-system --replicas=0
 
 Do **not** `kubectl delete validatingwebhookconfiguration` to disable it: the
 controller watches Delete events on its own VWC and recreates it within
-seconds (fail-open until the manifest's cert-manager annotation is reapplied,
-with a `ConfigRecreated` Warning Event) — deleting disables nothing and only
-costs you the caBundle.
+seconds, with a `ConfigRecreated` Warning Event. The recreated object is
+fail-open until its `caBundle` is back: cainjector re-injects it when the
+controller runs with `--cert-manager-inject-ca-from` (the default in
+`deploy/base` and the chart with cert-manager); with a static `tls.caBundle`
+it stays empty until the manifest is re-applied. Deleting disables nothing.
 </details>
 
 ## Changelog
@@ -787,7 +1043,7 @@ See [CHANGELOG.md](CHANGELOG.md) — breaking changes and upgrade notes are call
 - [x] Namespace-teardown cascade handling
 - [x] Readiness gated on TLS listener, informer cache sync, and graceful `SIGTERM` drain (`--shutdown-delay`)
 - [x] Dedicated-namespace webhook deployment (`--webhook-namespace`)
-- [x] Prometheus metrics & 7 shipped `PrometheusRule` alerts, including CA-bundle and ownership-conflict detection
+- [x] Prometheus metrics & shipped `PrometheusRule` alerts, including CA-bundle and ownership-conflict detection
 - [x] Audit mode, bypass annotation, and `reconcile: disabled`
 - [x] Signed multi-arch images, SLSA Level 3 provenance, signed OCI Helm chart, and weekly CVE scans
 
@@ -795,11 +1051,12 @@ See [CHANGELOG.md](CHANGELOG.md) — breaking changes and upgrade notes are call
 
 Planned enhancements:
 
-- **Allowlisting non-SSA controllers on UPDATE** — the existing
-  `--system-controller-sas` allowlist covers CREATE of derived resources and
-  lifecycle DELETE only. A controller that mutates a Flux-owned field *without*
-  using Server-Side Apply is still denied, because there is no `managedFields`
-  entry to attribute the change to. Today the answer is `.spec.ignore` /
+- **Allowlisting controllers on UPDATE** — the existing
+  `--system-controller-sas` allowlist covers CREATE of derived resources,
+  lifecycle DELETE and added ownerReferences only. A controller that writes a
+  field Flux declares is denied whatever its apply method: the decision depends
+  on Flux's ownership of the field, not on the writer. Today the answer is to
+  stop declaring the field in Git, `.spec.ignore` /
   `HelmRelease.spec.driftDetection.ignore` on the owning Flux resource, or the
   bypass annotation.
 - **Per-resource field exclusion** — `.spec.ignore` and
@@ -843,6 +1100,8 @@ git push origin feat/my-feature
 - [DEVELOPMENT.md](DEVELOPMENT.md) — Local build, test and deploy workflow
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines, DCO sign-off and commit conventions
 - [AGENTS.md](AGENTS.md) — AI assistant guidance, architecture, configuration and conventions (`CLAUDE.md` symlinks here)
+- [SECURITY.md](SECURITY.md) — Security model, vulnerability reporting and release verification
+- [charts/flux-drift-webhook/README.md](charts/flux-drift-webhook/README.md) — Helm chart values, upgrade and uninstall notes
 
 ## Related Projects
 

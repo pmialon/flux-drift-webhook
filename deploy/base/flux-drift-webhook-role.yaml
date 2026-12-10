@@ -1,3 +1,7 @@
+# Permissions the webhook only needs in its own namespace. The Role keeps the
+# name it had as the leader-election grant: a rename would leave the old Role
+# and RoleBinding behind on installs applied without pruning.
+#
 # Leader election, previously an unscoped cluster-wide grant on leases: a
 # namespaced Role confines it to the Flux namespace, and get/update to the one
 # lease the manager actually uses (LeaderElectionID). create cannot be
@@ -15,3 +19,11 @@ rules:
     resources: ["leases"]
     resourceNames: ["flux-drift-webhook-leader"]
     verbs: ["get", "update"]
+  # The controller reads its backing Service before recreating a deleted
+  # ValidatingWebhookConfiguration: no Service means the webhook is being
+  # uninstalled, and a configuration recreated at that point would outlive it.
+  # One direct read of one named object, hence get on that name only.
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: ["flux-drift-webhook"]
+    verbs: ["get"]

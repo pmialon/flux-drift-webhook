@@ -19,6 +19,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -36,8 +37,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/pmialon/flux-drift-webhook/internal/config"
 	"github.com/pmialon/flux-drift-webhook/internal/metrics"
@@ -111,15 +114,32 @@ type WebhookConfigReconciler struct {
 func (r *WebhookConfigReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx).WithValues("webhook", r.WebhookName)
 
-	ref := &admissionregistrationv1.ValidatingWebhookConfiguration{
+	rules := wildcardRules()
+
+	// SSA merges by webhook entry name, so they must match the deployed manifest.
+	// The TypeMeta carries the GVK required by SSA (and by the Event reference).
+	vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "admissionregistration.k8s.io/v1",
 			Kind:       "ValidatingWebhookConfiguration",
 		},
 		ObjectMeta: metav1.ObjectMeta{Name: r.WebhookName},
+		Webhooks: []admissionregistrationv1.ValidatingWebhook{
+			r.buildWebhookEntry("kustomize."+r.WebhookName, config.KustomizeLabelName, rules),
+			r.buildWebhookEntry("helm."+r.WebhookName, config.HelmLabelName, rules),
+		},
+	}
+	if r.CertManagerInjectCAFrom != "" {
+		vwc.Annotations = map[string]string{certManagerInjectCAAnnotation: r.CertManagerInjectCAFrom}
 	}
 
-	rules := wildcardRules()
+	fail := func(action string, err error) (ctrl.Result, error) {
+		r.Metrics.RecordConfigUpdate("error")
+		r.Metrics.SetConfigSyncSuccess(false)
+		r.event(vwc, corev1.EventTypeWarning, "ConfigUpdateFailed", "failed to %s ValidatingWebhookConfiguration: %v", action, err)
+		log.Error(err, "failed to "+action+" ValidatingWebhookConfiguration")
+		return ctrl.Result{}, err
+	}
 
 	// Detect an out-of-band delete so from-scratch recreation is surfaced via a
 	// Warning Event, while propagating transient/RBAC Get failures instead of
@@ -128,54 +148,19 @@ func (r *WebhookConfigReconciler) Reconcile(ctx context.Context, _ ctrl.Request)
 	existing := &admissionregistrationv1.ValidatingWebhookConfiguration{}
 	if err := r.Get(ctx, client.ObjectKey{Name: r.WebhookName}, existing); err != nil {
 		if !apierrors.IsNotFound(err) {
-			r.Metrics.RecordConfigUpdate("error")
-			r.Metrics.SetConfigSyncSuccess(false)
-			r.event(ref, corev1.EventTypeWarning, "ConfigUpdateFailed", "failed to get ValidatingWebhookConfiguration: %v", err)
-			log.Error(err, "failed to get ValidatingWebhookConfiguration")
-			return ctrl.Result{}, err
+			return fail("get", err)
 		}
 		recreating = true
 	}
 
-	// SSA merges by webhook entry name, so they must match the deployed manifest
-	objMeta := metav1.ObjectMeta{
-		Name: r.WebhookName,
-	}
-	if r.CertManagerInjectCAFrom != "" {
-		objMeta.Annotations = map[string]string{
-			certManagerInjectCAAnnotation: r.CertManagerInjectCAFrom,
-		}
-	}
-	vwc := &admissionregistrationv1.ValidatingWebhookConfiguration{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "admissionregistration.k8s.io/v1",
-			Kind:       "ValidatingWebhookConfiguration",
-		},
-		ObjectMeta: objMeta,
-		Webhooks: []admissionregistrationv1.ValidatingWebhook{
-			r.buildWebhookEntry("kustomize."+r.WebhookName, config.KustomizeLabelName, rules),
-			r.buildWebhookEntry("helm."+r.WebhookName, config.HelmLabelName, rules),
-		},
-	}
-
-	// Server-side apply via the typed Client.Apply() (controller-runtime v0.24+).
-	// The VWC is converted to an unstructured apply configuration; its TypeMeta
-	// above carries the GVK required by SSA.
+	// Server-side apply: the VWC is converted to an unstructured apply configuration.
 	uns, err := runtime.DefaultUnstructuredConverter.ToUnstructured(vwc)
 	if err != nil {
-		r.Metrics.RecordConfigUpdate("error")
-		r.Metrics.SetConfigSyncSuccess(false)
-		r.event(ref, corev1.EventTypeWarning, "ConfigUpdateFailed", "failed to convert ValidatingWebhookConfiguration: %v", err)
-		log.Error(err, "failed to convert ValidatingWebhookConfiguration to unstructured")
-		return ctrl.Result{}, err
+		return fail("convert", err)
 	}
 	applyConfig := client.ApplyConfigurationFromUnstructured(&unstructured.Unstructured{Object: uns})
 	if err := r.Apply(ctx, applyConfig, client.ForceOwnership, client.FieldOwner("flux-drift-webhook")); err != nil {
-		r.Metrics.RecordConfigUpdate("error")
-		r.Metrics.SetConfigSyncSuccess(false)
-		r.event(ref, corev1.EventTypeWarning, "ConfigUpdateFailed", "failed to apply ValidatingWebhookConfiguration: %v", err)
-		log.Error(err, "failed to apply ValidatingWebhookConfiguration")
-		return ctrl.Result{}, err
+		return fail("apply", err)
 	}
 
 	r.Metrics.RecordConfigUpdate("success")
@@ -192,20 +177,20 @@ func (r *WebhookConfigReconciler) Reconcile(ctx context.Context, _ ctrl.Request)
 
 	if recreating {
 		if r.CertManagerInjectCAFrom != "" {
-			r.event(ref, corev1.EventTypeWarning, "ConfigRecreated",
+			r.event(vwc, corev1.EventTypeWarning, "ConfigRecreated",
 				"ValidatingWebhookConfiguration %s was absent and has been recreated with %s=%s; "+
 					"admission calls fail open until cert-manager cainjector injects the caBundle",
 				r.WebhookName, certManagerInjectCAAnnotation, r.CertManagerInjectCAFrom)
 			log.Info("recreated absent ValidatingWebhookConfiguration with cert-manager inject-ca-from annotation",
 				"injectCAFrom", r.CertManagerInjectCAFrom)
 		} else {
-			r.event(ref, corev1.EventTypeWarning, "ConfigRecreated",
+			r.event(vwc, corev1.EventTypeWarning, "ConfigRecreated",
 				"ValidatingWebhookConfiguration %s was absent and has been recreated without the cert-manager caBundle annotation; "+
 					"admission calls fail TLS (fail-open under failurePolicy Ignore) until the deployment manifest is reapplied", r.WebhookName)
 			log.Info("recreated absent ValidatingWebhookConfiguration; reapply the deployment manifest to restore the cert-manager annotation")
 		}
 	}
-	r.event(ref, corev1.EventTypeNormal, "ConfigUpdated", "updated ValidatingWebhookConfiguration with %d rules", len(rules))
+	r.event(vwc, corev1.EventTypeNormal, "ConfigUpdated", "updated ValidatingWebhookConfiguration with %d rules", len(rules))
 	log.V(1).Info("updated ValidatingWebhookConfiguration", "rulesCount", len(rules))
 
 	return ctrl.Result{RequeueAfter: r.ResyncInterval}, nil
@@ -235,16 +220,6 @@ func (r *WebhookConfigReconciler) Reconcile(ctx context.Context, _ ctrl.Request)
 func (r *WebhookConfigReconciler) buildWebhookEntry(
 	name, labelKey string, rules []admissionregistrationv1.RuleWithOperations,
 ) admissionregistrationv1.ValidatingWebhook {
-	sideEffects := admissionregistrationv1.SideEffectClassNone
-	failurePolicy := r.FailurePolicy
-	if failurePolicy == "" {
-		failurePolicy = admissionregistrationv1.Ignore
-	}
-	timeoutSeconds := r.TimeoutSeconds
-	if timeoutSeconds == 0 {
-		timeoutSeconds = 3
-	}
-	matchPolicy := admissionregistrationv1.Equivalent
 	servicePort := r.WebhookServicePort
 	if servicePort <= 0 {
 		servicePort = defaultWebhookServicePort
@@ -265,7 +240,7 @@ func (r *WebhookConfigReconciler) buildWebhookEntry(
 				{
 					Key:      "kubernetes.io/metadata.name",
 					Operator: metav1.LabelSelectorOpNotIn,
-					Values:   r.excludedNamespaces(),
+					Values:   config.BuildExcludedNamespaces(r.WebhookNamespace, r.FluxNamespace, r.ExtraExcludedNamespaces),
 				},
 			},
 		},
@@ -274,62 +249,76 @@ func (r *WebhookConfigReconciler) buildWebhookEntry(
 				{Key: labelKey, Operator: metav1.LabelSelectorOpExists},
 			},
 		},
-		FailurePolicy:           &failurePolicy,
-		MatchPolicy:             &matchPolicy,
-		TimeoutSeconds:          &timeoutSeconds,
-		SideEffects:             &sideEffects,
+		FailurePolicy:           new(cmp.Or(r.FailurePolicy, admissionregistrationv1.Ignore)),
+		MatchPolicy:             new(admissionregistrationv1.Equivalent),
+		TimeoutSeconds:          new(cmp.Or(r.TimeoutSeconds, 3)),
+		SideEffects:             new(admissionregistrationv1.SideEffectClassNone),
 		AdmissionReviewVersions: []string{"v1"},
 		MatchConditions:         matchConditions(),
 	}
 }
 
-// excludedNamespaces returns the namespaces the webhook never intercepts: the
-// control-plane namespaces, the webhook's own namespace (self-deadlock
-// avoidance), the Flux namespace when distinct from WebhookNamespace, then any
-// operator-configured extras in their given order. The order mirrors the
-// deployed manifests — the values list is atomic under SSA, so both appliers
-// must produce the exact same value.
-func (r *WebhookConfigReconciler) excludedNamespaces() []string {
-	extras := r.ExtraExcludedNamespaces
-	if r.FluxNamespace != "" && r.FluxNamespace != r.WebhookNamespace {
-		extras = append([]string{r.FluxNamespace}, extras...)
-	}
-	return config.BuildExcludedNamespaces(r.WebhookNamespace, extras)
-}
+// subresourceMetadataExpression keeps the sub-resource requests the rule
+// selects out of the webhook unless they change the parent's metadata. Status
+// is written constantly (every controller, every HPA sync), almost never
+// together with metadata: without this pre-filter each of those writes would
+// pay a webhook round-trip for nothing.
+//
+// request.subResource is absent, not empty, on a main-resource request, and
+// reading an absent key is an evaluation error — which failurePolicy Ignore
+// turns into "admit without calling the webhook", for every request. Hence
+// has() first; the comparison with "" only guards against the API server ever
+// serialising the empty value.
+const subresourceMetadataExpression = `!has(request.subResource) || request.subResource == "" || ` +
+	`(request.operation == "UPDATE" && ` +
+	`["labels", "annotations", "ownerReferences", "finalizers"].exists(f, ` +
+	`(f in object.metadata ? object.metadata[f] : null) != (f in oldObject.metadata ? oldObject.metadata[f] : null)))`
 
-// matchConditions returns the CEL pre-filters carrying the API-group exclusions,
-// one per entry in config.ExcludedGroups.
+// matchConditions returns the CEL pre-filters: the API-group exclusions, one
+// per entry in config.ExcludedGroups, then the sub-resource filter.
 //
 // The API server evaluates matchConditions after the rules, namespaceSelector
 // and objectSelector, so these only run for objects already carrying a Flux
-// ownership label — the cost is negligible and the exclusion is exact.
+// ownership label — the cost is negligible and the exclusion is exact. The
+// handler does not depend on either: it allows the excluded groups itself and
+// evaluates whatever sub-resource update reaches it.
 func matchConditions() []admissionregistrationv1.MatchCondition {
 	excluded := config.ExcludedGroups()
-	conditions := make([]admissionregistrationv1.MatchCondition, 0, len(excluded))
+	conditions := make([]admissionregistrationv1.MatchCondition, 0, len(excluded)+1)
 	for _, group := range excluded {
 		conditions = append(conditions, admissionregistrationv1.MatchCondition{
 			Name:       "exclude-" + group,
 			Expression: fmt.Sprintf("request.resource.group != %q", group),
 		})
 	}
-	return conditions
+	return append(conditions, admissionregistrationv1.MatchCondition{
+		Name:       "subresource-changes-metadata",
+		Expression: subresourceMetadataExpression,
+	})
 }
 
 // wildcardRules returns the single rule the webhook registers: every group,
-// version and resource, at every scope. The API-group exclusions live in the CEL
-// matchConditions instead of in the rule list.
+// version and resource, at every scope, plus the sub-resources of
+// config.MetadataSubresources ("*" alone selects no sub-resource). The API-group
+// exclusions live in the CEL matchConditions instead of in the rule list.
 //
 // This replaced a rule per discovered GroupVersion, refreshed on a timer. A CRD
 // installed at any moment is now covered immediately rather than after up to a
 // refresh interval, and the ValidatingWebhookConfiguration no longer carries a
 // rule list that grows with the cluster's API surface.
 func wildcardRules() []admissionregistrationv1.RuleWithOperations {
+	subresources := config.MetadataSubresources()
+	resources := make([]string, 0, 1+len(subresources))
+	resources = append(resources, "*")
+	for _, sub := range subresources {
+		resources = append(resources, "*/"+sub)
+	}
 	return []admissionregistrationv1.RuleWithOperations{{
 		Rule: admissionregistrationv1.Rule{
 			APIGroups:   []string{"*"},
 			APIVersions: []string{"*"},
-			Resources:   []string{"*"},
-			Scope:       ptr(admissionregistrationv1.AllScopes),
+			Resources:   resources,
+			Scope:       new(admissionregistrationv1.AllScopes),
 		},
 		Operations: []admissionregistrationv1.OperationType{
 			admissionregistrationv1.Create,
@@ -358,9 +347,18 @@ func (r *WebhookConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return obj.GetName() == r.WebhookName
 	}
 
+	// One reconciliation as soon as the controller runs, whatever the cluster
+	// holds: a configuration deleted while no replica was leading raises no
+	// event, and nothing else would ever bring it back.
+	atStart := make(chan event.GenericEvent, 1)
+	atStart <- event.GenericEvent{Object: &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: r.WebhookName},
+	}}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("webhook-config").
 		For(&admissionregistrationv1.ValidatingWebhookConfiguration{}).
+		WatchesRawSource(source.Channel(atStart, &handler.EnqueueRequestForObject{})).
 		WithOptions(ctrlcontroller.Options{
 			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](
 				time.Second,
@@ -376,9 +374,6 @@ func (r *WebhookConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			},
 			DeleteFunc: func(e event.DeleteEvent) bool {
 				return nameFilter(e.Object)
-			},
-			GenericFunc: func(_ event.GenericEvent) bool {
-				return false
 			},
 		}).
 		Complete(r)
@@ -429,8 +424,4 @@ func allCABundlesPresent(webhooks []admissionregistrationv1.ValidatingWebhook) b
 		}
 	}
 	return true
-}
-
-func ptr[T any](v T) *T {
-	return &v
 }

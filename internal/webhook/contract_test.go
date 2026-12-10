@@ -19,9 +19,9 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -40,7 +40,7 @@ func recordedDecision(t *testing.T, handler *DriftPreventionHandler, req admissi
 	reg := prometheus.NewRegistry()
 	handler.Metrics = metrics.NewMetricsWithRegistry(reg)
 
-	handler.Handle(context.Background(), req)
+	resp := handler.Handle(context.Background(), req)
 
 	families, err := reg.Gather()
 	if err != nil {
@@ -61,6 +61,12 @@ func recordedDecision(t *testing.T, handler *DriftPreventionHandler, req admissi
 	}
 	if len(decisions) != 1 {
 		t.Fatalf("expected exactly one recorded decision, got %v", decisions)
+	}
+	// The label and the verdict are set in different places: a request counted
+	// as denied and answered "allowed" would pass every label assertion.
+	enforced := !handler.AuditOnly && (!handler.AllowDryRun || !isDryRun(req))
+	if enforced && strings.HasPrefix(decisions[0], "allowed_") != resp.Allowed {
+		t.Errorf("decision %q recorded for a response with allowed=%v", decisions[0], resp.Allowed)
 	}
 	return decisions[0]
 }
@@ -100,7 +106,7 @@ func TestDecisionLabelContract(t *testing.T) {
 	}{
 		{ReasonAllowedSubresource, func(t *testing.T) (*DriftPreventionHandler, admission.Request) {
 			req := createAdmissionRequest(admissionv1.Update, createTestObject(nil, nil), "default", "test-pod")
-			req.SubResource = "status"
+			req.SubResource = "scale"
 			return newTestHandler(), req
 		}},
 		{ReasonAllowedExcludedGroup, func(t *testing.T) (*DriftPreventionHandler, admission.Request) {
@@ -236,6 +242,20 @@ func TestDecisionLabelContract(t *testing.T) {
 			req.UserInfo = adminUser()
 			return newTestHandler(), req
 		}},
+		{ReasonDeniedOwnerReferenceAdded, func(t *testing.T) (*DriftPreventionHandler, admission.Request) {
+			old := buildTestJSON(fluxKustomizeLabels, nil, fluxMF, nil)
+			updated := withOwnerRefs(t, old,
+				metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "gone", UID: "no-such-uid"})
+			return newTestHandler(), podUpdate(old, updated, adminUser())
+		}},
+		{ReasonDeniedParseError, func(t *testing.T) (*DriftPreventionHandler, admission.Request) {
+			// A number beyond float64 range passes the metadata-only decode
+			// (the field is never looked at) and fails the full-object decode
+			// the diff needs.
+			old := buildTestJSON(fluxKustomizeLabels, nil, fluxMF, nil)
+			updated := []byte(strings.Replace(string(old), `"kind":"Pod"`, `"kind":"Pod","spec":{"x":1e400}`, 1))
+			return newTestHandler(), podUpdate(old, updated, adminUser())
+		}},
 		{ReasonDeniedCreateFluxLabels, func(t *testing.T) (*DriftPreventionHandler, admission.Request) {
 			handler := newHandlerWithOwnerInventory(t, "default_test-pod__Pod")
 			req := createAdmissionRequest(admissionv1.Create, createTestObject(fluxKustomizeLabels, nil), "default", "test-pod")
@@ -278,20 +298,6 @@ func TestDecisionLabelContract(t *testing.T) {
 		covered[tt.reason] = true
 	}
 
-	// denied_parse_error is defence in depth: any payload that fails
-	// parseAndDiff's map unmarshal fails metadata extraction first
-	// (denied_metadata_error), so it is unreachable through Handle by
-	// construction — pin it at the function level instead.
-	t.Run(ReasonDeniedParseError, func(t *testing.T) {
-		h := newTestHandler()
-		req := deploymentUpdateRequest([]byte(`{"bad"`), []byte(`{}`))
-		_, denied := h.parseAndDiff(req, logr.Discard())
-		if denied == nil || denied.reason != ReasonDeniedParseError {
-			t.Fatalf("parseAndDiff on malformed old object = %v, want %s", denied, ReasonDeniedParseError)
-		}
-	})
-	covered[ReasonDeniedParseError] = true
-
 	// Every documented reason must be exercised above; every exercised reason
 	// must be documented. Either direction failing means the operator contract
 	// and the code have drifted.
@@ -318,5 +324,3 @@ func TestAllDecisionReasonsUnique(t *testing.T) {
 		}
 	}
 }
-
-var _ = metav1.Now // keep metav1 imported for future fixtures
