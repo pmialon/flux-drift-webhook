@@ -70,6 +70,7 @@ func TestIntegration_RunServesUntilCancelled(t *testing.T) {
 		"--health-probe-bind-addr=" + health,
 		"--webhook-name=" + webhookName,
 		"--cert-manager-inject-ca-from=flux-system/flux-drift-webhook",
+		"--enable-pprof",
 		"--shutdown-delay=2s",
 		"--log-level=error",
 	}

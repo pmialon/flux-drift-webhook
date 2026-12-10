@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -239,5 +240,18 @@ func TestRun_StopsBeforeServing(t *testing.T) {
 				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.wantStderr)
 			}
 		})
+	}
+}
+
+// A client configuration the manager cannot use is returned as an error.
+func TestRun_UnusableClientConfiguration(t *testing.T) {
+	cfg := &rest.Config{
+		Host:            "https://127.0.0.1:1",
+		TLSClientConfig: rest.TLSClientConfig{CAFile: filepath.Join(t.TempDir(), "absent.crt")},
+	}
+	err := run(context.Background(), []string{"--log-level=error"}, io.Discard, io.Discard,
+		func() (*rest.Config, error) { return cfg, nil })
+	if err == nil || !strings.Contains(err.Error(), "unable to create manager") {
+		t.Fatalf("run() error = %v, want the manager creation to fail", err)
 	}
 }
