@@ -95,9 +95,7 @@ flags.
 
 ## Releasing
 A release is cut by pushing a `vX.Y.Z` tag; `.github/workflows/release.yaml` does the rest with the
-scripts under `hack/release/`. **No release has gone through this pipeline yet**: it was rehearsed
-locally against a throw-away registry, so the first tag is the first execution of its signing,
-provenance, verification, draft and publish jobs. A rehearsal on a fork works without edits (paths
+scripts under `hack/release/`. 0.5.0 was the first release to go through this pipeline. A rehearsal on a fork works without edits (paths
 and identity derive from `GITHUB_REPOSITORY`).
 
 1. Bump `version` and `appVersion` in `charts/flux-drift-webhook/Chart.yaml` and `newTag` in both
@@ -149,8 +147,8 @@ path-filtered: do not make it a required status check.
 `slsa-verifier` yourself before running `verify-release.sh`.
 
 ### Pins Dependabot does not bump
-Dependabot covers Go modules, GitHub Actions, the `Dockerfile` base images and the chart's test
-image, each after a 7-day cooldown. These are bumped by hand:
+Dependabot covers Go modules, GitHub Actions and the `Dockerfile` base images, each after a 7-day
+cooldown. These are bumped by hand:
 
 | Pin | Where |
 |-----|-------|
@@ -161,6 +159,7 @@ image, each after a 7-day cooldown. These are bumped by hand:
 | `kubeconform`, `kustomize`, `shellcheck`, with their sha256 | `hack/ci-install-tools.sh` |
 | `crane`, GoReleaser, `slsa-verifier`, with their sha256 | `hack/release/install-tools.sh` |
 | `registry:2.8.3@sha256:…` | `release-dry-run.yaml` (service container) |
+| `busybox` (`helm test`) | `tests.image` in the chart's `values.yaml` and README: Dependabot's `helm` updater queries `docker.io` for a fully qualified image, which its proxy refuses |
 | cert-manager, Prometheus Operator CRDs, Flux, podinfo | `Makefile` (`*_VERSION`), then `make e2e-vendor` |
 
 cosign, Syft, zizmor, hadolint and Trivy follow the actions that install them, which Dependabot

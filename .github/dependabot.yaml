@@ -57,11 +57,3 @@ updates:
       docker:
         patterns:
           - "*"
-  # The chart's `helm test` image (tests.image in values.yaml).
-  - package-ecosystem: "helm"
-    labels: ["dependencies"]
-    directory: "/charts/flux-drift-webhook"
-    schedule:
-      interval: "weekly"
-    cooldown:
-      default-days: 7
