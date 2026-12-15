@@ -7,6 +7,21 @@ read the **Breaking / upgrade notes** before widening a version range).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-15
+
+Maintenance release: toolchain and dependency refresh clearing the CVEs
+surfaced by the weekly `govulncheck` scan (closes #68). No change to the
+webhook's behaviour, the chart templates or the manifests besides the version.
+
+### Security
+
+- Go 1.27.5 (`golang:1.27.5-alpine` build image): `GO-2026-7037`,
+  `GO-2026-7038`, `GO-2026-7039`, `GO-2026-7049` (`net/http`,
+  `mime/multipart`, `encoding/json`), and the standard-library side of
+  `GO-2026-7051` and `GO-2026-7052`.
+- `golang.org/x/net` v0.64.0: `GO-2026-7051` (IDNA processing, reachable from
+  the VWC controller's API client) and `GO-2026-7052` (HTTP/2).
+
 ## [0.5.1] - 2026-12-10
 
 No change to the webhook, the chart templates or the manifests besides the
@@ -772,7 +787,8 @@ Initial release: field-level drift prevention for FluxCD-managed resources
 (SSA managedFields-based), audit and enforce modes, Kustomize manifests and
 Helm chart, cosign-signed multi-arch images with SBOM and SLSA provenance.
 
-[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/pmialon/flux-drift-webhook/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/pmialon/flux-drift-webhook/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/pmialon/flux-drift-webhook/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/pmialon/flux-drift-webhook/compare/v0.4.3...v0.4.4
