@@ -442,7 +442,7 @@ Every reason is a constant in `internal/webhook/reasons.go`, and the exported `A
 
 ## Prerequisites
 
-- Go 1.27.4
+- Go 1.27.5
 - Kubernetes 1.30+ (CEL `matchConditions` are GA from 1.30)
 - cert-manager installed in cluster
 - FluxCD installed in `flux-system` namespace
